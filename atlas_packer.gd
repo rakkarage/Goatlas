@@ -45,6 +45,7 @@ const COLOR_SLICE_LABEL := Color(1, 1, 1, 0.85)
 @onready var _canvas: Control = %Canvas
 @onready var _pack_dialog: FileDialog = %PackDialog
 @onready var _dir_dialog: FileDialog = %DirDialog
+@onready var _pixel_art: CheckBox = %PixelArt
 
 # scanned atlas data
 var _groups: Array[Dictionary] = [] # one per source image
@@ -89,6 +90,9 @@ func _ready() -> void:
 	_canvas.draw.connect(_draw_canvas)
 	_canvas.gui_input.connect(_on_canvas_gui_input)
 	_canvas.resized.connect(_canvas.queue_redraw)
+	_pixel_art.toggled.connect(_on_pixel_art_toggled)
+	_pixel_art.button_pressed = ProjectSettings.get_setting("rendering/textures/canvas_textures/default_texture_filter", 0) == 0
+	_apply_pixel_art(_pixel_art.button_pressed)
 	_pack_dialog.current_path = DEFAULT_PACK_OUTPUT
 	_apply_cli_root()
 	_scan()
@@ -115,6 +119,16 @@ func _apply_cli_root() -> void:
 		if not a.begins_with("-"):
 			_root_input.text = a
 			return
+
+func _on_pixel_art_toggled(checked: bool) -> void:
+	_apply_pixel_art(checked)
+
+func _apply_pixel_art(checked: bool) -> void:
+	# Live pixel-art preview: nearest filtering + 2D snapping.
+	_canvas.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if checked else CanvasItem.TEXTURE_FILTER_LINEAR
+	get_viewport().snap_2d_transforms_to_pixel = checked
+	get_viewport().snap_2d_vertices_to_pixel = checked
+	_canvas.queue_redraw()
 
 func _on_browse_pressed() -> void:
 	var current := _root_input.text.strip_edges()
