@@ -5,12 +5,6 @@ extends Control
 ## Scans AtlasTexture .tres files, shows where each slice lives on its source
 ## image, and can break slices into their own images or pack selected slices
 ## into one shared atlas.
-##
-## DESKTOP BUILD. The tool browses folders on the user's disk and writes
-## .tres / .import files straight back into the scanned project, which a
-## browser sandbox cannot do, so the web export path was removed entirely.
-## Folder picking uses the native OS dialog when the platform has one and
-## falls back to Godot's own filesystem FileDialog when it does not.
 
 #region 📐 Constants
 
