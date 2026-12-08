@@ -102,7 +102,8 @@ func _apply_cli_root() -> void:
 	#   AtlasPacker --root /path/to/project
 	#   AtlasPacker /path/to/project
 	var args := OS.get_cmdline_user_args()
-	if args.is_empty():
+	var explicit := not args.is_empty()
+	if not explicit:
 		args = OS.get_cmdline_args()
 		if args.size() > 0:
 			args = args.slice(1) # drop the executable path
@@ -110,15 +111,34 @@ func _apply_cli_root() -> void:
 		var a := String(args[i])
 		if a == "--root" or a == "-r":
 			if i + 1 < args.size():
-				_root_input.text = String(args[i + 1])
+				var val := String(args[i + 1])
+				if _is_root_dir_arg(val):
+					_root_input.text = val
 				return
 			continue
 		if a.begins_with("--root="):
-			_root_input.text = a.substr(a.find("=") + 1)
+			var val := a.substr(a.find("=") + 1)
+			if _is_root_dir_arg(val):
+				_root_input.text = val
 			return
 		if not a.begins_with("-"):
-			_root_input.text = a
-			return
+			# Ignore scene/resource files Godot passes as startup args (e.g. res://atlas_packer.tscn).
+			if _is_root_dir_arg(a):
+				_root_input.text = a
+				return
+			# Keep scanning; only an existing directory is accepted as root.
+			continue
+
+func _is_root_dir_arg(value: String) -> bool:
+	var v := value.strip_edges()
+	if v == "":
+		return false
+	# Never treat a scene/script/resource file as a scan root.
+	var lower := v.to_lower()
+	if lower.ends_with(".tscn") or lower.ends_with(".scn") or lower.ends_with(".res") or lower.ends_with(".tres") or lower.ends_with(".gd"):
+		return false
+	var abs_path := ProjectSettings.globalize_path(v) if v.begins_with("res://") else v
+	return DirAccess.dir_exists_absolute(abs_path)
 
 func _on_pixel_art_toggled(checked: bool) -> void:
 	_apply_pixel_art(checked)
