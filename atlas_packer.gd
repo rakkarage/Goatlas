@@ -314,7 +314,6 @@ func _draw_checker(rect: Rect2) -> void:
 func _draw_canvas() -> void:
 	var font := get_theme_default_font()
 	var font_size := get_theme_default_font_size()
-	var drawn_label_rects: Array[Rect2] = []
 	var view_rect := Rect2(Vector2.ZERO, _canvas.size).grow(64.0) # small margin so near-edge labels don't pop
 	for gi in _groups.size():
 		var group: Dictionary = _groups[gi]
@@ -360,17 +359,17 @@ func _draw_canvas() -> void:
 			_canvas.draw_rect(item_rect, fill, true)
 			_canvas.draw_rect(item_rect, line, false, line_w)
 
-			# Only layout/draw labels for on-screen, readable slices (perf: avoids O(n^2) over the whole atlas).
+			# Only draw labels for on-screen, readable slices.
 			if _zoom >= 0.35 and on_screen and item_rect.size.x >= 12.0 and item_rect.size.y >= 8.0:
 				var item_name: String = item["name"]
 				var max_chars := maxi(4, int(item_rect.size.x / 7.0))
 				if item_name.length() > max_chars:
 					item_name = item_name.substr(0, max_chars - 1) + "…"
 
-				# Size scale: follows zoom a bit; mid/parent labels get a small bump.
-				var label_font_size := clampi(int(roundf(11.0 + clampf(_zoom - 0.5, 0.0, 1.5) * 3.0)), 9, 15)
+				# Size scale: fixed for stable layout; mid/parent labels get a small bump.
+				var label_font_size := 12
 				if is_mid:
-					label_font_size = mini(label_font_size + 1, 16)
+					label_font_size = 13
 
 				# Color scale: leaf = cool cyan, mid = warm yellow->orange by child count.
 				var label_col := Color(0.72, 0.95, 1.0, 0.90)
@@ -378,36 +377,9 @@ func _draw_canvas() -> void:
 					var t := clampf(float(int(item["children"])) / 8.0, 0.0, 1.0)
 					label_col = Color(1.0, 0.92, 0.55, 0.92).lerp(Color(1.0, 0.62, 0.25, 0.96), t)
 
-				var label_size := font.get_string_size(item_name, HORIZONTAL_ALIGNMENT_LEFT, -1, label_font_size)
-				var label_pos := item_rect.position + Vector2(2, 12.0)
-				var lh := float(label_font_size) + 2.0
-				var label_rect := Rect2(Vector2(label_pos.x, label_pos.y - float(label_font_size)), Vector2(label_size.x, lh))
-
-				# Collision-based stacking: bump down until free of other labels.
-				# Only check recent rects (locality) to cap cost in GDScript.
-				var start_y := label_pos.y
-				var guard := 0
-				while guard < 32:
-					var hit := false
-					var start_i := maxi(0, drawn_label_rects.size() - 80)
-					for i in range(start_i, drawn_label_rects.size()):
-						var placed: Rect2 = drawn_label_rects[i]
-						if label_rect.intersects(placed):
-							label_pos.y = placed.end.y + float(label_font_size)
-							label_rect = Rect2(Vector2(label_pos.x, label_pos.y - float(label_font_size)), Vector2(label_size.x, lh))
-							hit = true
-							break
-					if not hit:
-						break
-					guard += 1
-					# Don't push labels outside small slices; fall back to the original line.
-					var small_box := item_rect.size.y < 48.0 or item_rect.size.x < 48.0
-					if small_box and label_pos.y > item_rect.end.y - 2.0:
-						label_pos.y = start_y
-						label_rect = Rect2(Vector2(label_pos.x, label_pos.y - float(label_font_size)), Vector2(label_size.x, lh))
-						break
-
-				drawn_label_rects.append(label_rect)
+				# Stable stagger: mid/parent lower than leaf. Avoids neighbor-collision zigzag.
+				var label_y := 24.0 if is_mid else 12.0
+				var label_pos := item_rect.position + Vector2(2, label_y)
 				_canvas.draw_string(font, label_pos, item_name, HORIZONTAL_ALIGNMENT_LEFT, maxf(item_rect.size.x - 4.0, 0.0), label_font_size, label_col)
 
 	# Hover info overlay (all slices under cursor, topmost first).
