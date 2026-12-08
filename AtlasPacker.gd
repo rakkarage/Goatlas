@@ -5,16 +5,12 @@ extends Control
 ## Scans AtlasTexture .tres files, shows where each slice lives on its source
 ## image, and can break slices into their own images or pack selected slices
 ## into one shared atlas.
-##
-## Open Code/Tools/AtlasPacker.tscn in the editor and run the scene
-## (or use it as a tool UI). This is a local tool; keep it self-contained so it
-## can be promoted to an addons/ EditorPlugin later.
 
 #region 📐 Constants
 
 # paths
-const DEFAULT_ROOT := "res://Visual/Atlas/"
-const DEFAULT_PACK_OUTPUT := "res://Visual/Atlas/Packed.webp"
+const DEFAULT_ROOT := ""
+const DEFAULT_PACK_OUTPUT := "res://Packed.webp"
 
 # layout
 const PAD := 24.0
@@ -54,6 +50,7 @@ var _groups: Array[Dictionary] = [] # one per source image
 var _entries: Array[Dictionary] = [] # every AtlasTexture slice, in draw order
 var _selected: Dictionary = {} # entry index -> true
 var _hover_index := -1
+var _hover_indices: Array[int] = []
 var _target_group_index := -1
 
 # view
@@ -94,9 +91,10 @@ func _on_browse_pressed() -> void:
 	var current := _root_input.text.strip_edges()
 	if current == "":
 		current = DEFAULT_ROOT
-	var abs_current := _abs_path(current)
-	if DirAccess.dir_exists_absolute(abs_current):
-		_dir_dialog.current_dir = abs_current
+	if current != "":
+		var abs_current := _abs_path(current)
+		if DirAccess.dir_exists_absolute(abs_current):
+			_dir_dialog.current_dir = abs_current
 	_dir_dialog.popup_centered()
 
 func _on_dir_selected(dir: String) -> void:
@@ -113,11 +111,16 @@ func _scan() -> void:
 	_entries.clear()
 	_selected.clear()
 	_hover_index = -1
+	_hover_indices.clear()
 	_target_group_index = -1
 
 	var root := _root_input.text.strip_edges()
 	if root == "":
 		root = DEFAULT_ROOT
+	if root == "":
+		_status.text = "Pick a root folder to scan."
+		_canvas.queue_redraw()
+		return
 	_scan_project_base = _find_project_base(root)
 	var tres_paths := _list_tres_files(root)
 	var by_source: Dictionary = {}
@@ -281,7 +284,7 @@ func _draw_canvas() -> void:
 			var r: Rect2i = item["region"]
 			var item_rect := Rect2(_to_view(pos + Vector2(r.position)), Vector2(r.size) * _zoom)
 			var is_sel := _selected.has(idx)
-			var is_hover := idx == _hover_index
+			var is_hover := _hover_indices.has(idx)
 			var is_mid: bool = item["is_mid"]
 			var fill := COLOR_SLICE_FILL
 			var line := COLOR_SLICE_LINE
@@ -303,11 +306,21 @@ func _draw_canvas() -> void:
 					item_name = item_name.substr(0, max_chars - 1) + "…"
 				_canvas.draw_string(font, item_rect.position + Vector2(2, 12), item_name, HORIZONTAL_ALIGNMENT_LEFT, maxf(item_rect.size.x - 4, 0), mini(font_size, 12), COLOR_SLICE_LABEL)
 
-	# Selection info overlay
-	if _hover_index >= 0 and _hover_index < _entries.size():
-		var item: Dictionary = _entries[_hover_index]
-		var info := "%s\n%s\nregion %s  size %s  children %d" % [item["name"], item["tres_path"], item["region"], item["size"], item["children"]]
-		_draw_info_box(info, font, font_size)
+	# Hover info overlay (all slices under cursor, topmost first).
+	if not _hover_indices.is_empty():
+		var lines: Array[String] = []
+		for n in _hover_indices.size():
+			var idx: int = _hover_indices[n]
+			if idx < 0 or idx >= _entries.size():
+				continue
+			var item: Dictionary = _entries[idx]
+			var kind := "mid" if bool(item["is_mid"]) else "leaf"
+			if n > 0:
+				lines.append("---")
+			lines.append("%s (%s)" % [item["name"], kind])
+			lines.append(String(item["tres_path"]))
+			lines.append("region %s  size %s  children %d" % [item["region"], item["size"], item["children"]])
+		_draw_info_box("\n".join(lines), font, font_size)
 
 func _draw_info_box(text: String, font: Font, font_size: int) -> void:
 	var pad := 8.0
@@ -353,9 +366,11 @@ func _on_canvas_gui_input(event: InputEvent) -> void:
 			_pan = _pan_origin + (mm.position - _pan_mouse_origin)
 			_canvas.queue_redraw()
 		else:
-			var new_hover := _entry_at(mm.position)
-			if new_hover != _hover_index:
+			var new_hovers := _entries_at(mm.position)
+			var new_hover := new_hovers[0] if not new_hovers.is_empty() else -1
+			if new_hover != _hover_index or new_hovers != _hover_indices:
 				_hover_index = new_hover
+				_hover_indices = new_hovers
 				_canvas.queue_redraw()
 
 func _zoom_at(view_pos: Vector2, factor: float) -> void:
@@ -394,7 +409,12 @@ func _handle_click(view_pos: Vector2, additive: bool) -> void:
 	_canvas.queue_redraw()
 
 func _entry_at(view_pos: Vector2) -> int:
-	# Iterate in reverse so topmost-drawn (later) wins; entries are in draw order so reverse is fine.
+	var hits := _entries_at(view_pos)
+	return hits[0] if not hits.is_empty() else -1
+
+func _entries_at(view_pos: Vector2) -> Array[int]:
+	# Topmost-drawn (later) first.
+	var out: Array[int] = []
 	for i in range(_entries.size() - 1, -1, -1):
 		var item: Dictionary = _entries[i]
 		var group: Dictionary = _groups[item["group_index"]]
@@ -402,8 +422,8 @@ func _entry_at(view_pos: Vector2) -> int:
 		var r: Rect2i = item["region"]
 		var rect := Rect2(_to_view(pos + Vector2(r.position)), Vector2(r.size) * _zoom)
 		if rect.has_point(view_pos):
-			return i
-	return -1
+			out.append(i)
+	return out
 
 #endregion
 
@@ -655,7 +675,7 @@ func _read_atlas_entry(path: String) -> Dictionary:
 		return entry
 	# Fallback: ResourceLoader (current project only). Skip non-AtlasTexture files.
 	var text := _get_tres_text(path)
-	if _scan_project_base != "" or text == "" or not text.contains('type="AtlasTexture"'):
+	if _scan_project_base != "" or text == "" or not text.begins_with('[gd_resource type="AtlasTexture"'):
 		return {}
 	var res := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE)
 	var at: AtlasTexture = res as AtlasTexture if res is AtlasTexture else null
@@ -680,7 +700,7 @@ func _read_atlas_entry(path: String) -> Dictionary:
 
 func _read_atlas_entry_from_text(path: String) -> Dictionary:
 	var text := _get_tres_text(path)
-	if text == "" or not text.contains("type=\"AtlasTexture\""):
+	if text == "" or not text.begins_with("[gd_resource type=\"AtlasTexture\""):
 		return {}
 	var region := _parse_rect2i(text, "region")
 	var atlas_ref := _parse_ext_resource_ref(text, "atlas")
