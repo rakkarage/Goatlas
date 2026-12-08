@@ -359,17 +359,15 @@ func _draw_canvas() -> void:
 			_canvas.draw_rect(item_rect, fill, true)
 			_canvas.draw_rect(item_rect, line, false, line_w)
 
-			# Only draw labels for on-screen, readable slices.
-			if _zoom >= 0.35 and on_screen and item_rect.size.x >= 12.0 and item_rect.size.y >= 8.0:
+			# Only draw labels for on-screen slices (same zoom gate for all, so they appear/disappear together).
+			if _zoom >= 0.6 and on_screen:
 				var item_name: String = item["name"]
 				var max_chars := maxi(4, int(item_rect.size.x / 7.0))
 				if item_name.length() > max_chars:
 					item_name = item_name.substr(0, max_chars - 1) + "…"
 
-				# Size scale: fixed for stable layout; mid/parent labels get a small bump.
+				# Fixed size for stable layout and consistent visibility.
 				var label_font_size := 12
-				if is_mid:
-					label_font_size = 13
 
 				# Color scale: leaf = cool cyan, mid = warm yellow->orange by child count.
 				var label_col := Color(0.72, 0.95, 1.0, 0.90)
