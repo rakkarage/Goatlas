@@ -1,0 +1,107 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" uid="uid://dgrqirdksu4hl" path="res://atlas_packer.gd" id="1_script"]
+
+[node name="AtlasPacker" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_script")
+
+[node name="Background" type="ColorRect" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+color = Color(0.0784314, 0.0862745, 0.101961, 1)
+
+[node name="Main" type="VBoxContainer" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+offset_left = 8.0
+offset_top = 8.0
+offset_right = -8.0
+offset_bottom = -8.0
+grow_horizontal = 2
+grow_vertical = 2
+theme_override_constants/separation = 6
+
+[node name="TopBar" type="HBoxContainer" parent="Main"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="RootLabel" type="Label" parent="Main/TopBar"]
+layout_mode = 2
+text = "Root"
+
+[node name="RootInput" type="LineEdit" parent="Main/TopBar"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+placeholder_text = "res://folder   or   /absolute/path/to/project"
+
+[node name="Browse" type="Button" parent="Main/TopBar"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Browse..."
+
+[node name="Scan" type="Button" parent="Main/TopBar"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Scan"
+
+[node name="Fit" type="Button" parent="Main/TopBar"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Fit"
+
+[node name="Unpack" type="Button" parent="Main/TopBar"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Unpack"
+
+[node name="Pack" type="Button" parent="Main/TopBar"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Pack"
+
+[node name="Clear" type="Button" parent="Main/TopBar"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Clear"
+
+[node name="Canvas" type="Control" parent="Main"]
+unique_name_in_owner = true
+clip_contents = true
+layout_mode = 2
+size_flags_vertical = 3
+custom_minimum_size = Vector2(0, 380)
+
+[node name="Status" type="TextEdit" parent="Main"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 96)
+layout_mode = 2
+editable = false
+scroll_following = true
+
+[node name="PackDialog" type="FileDialog" parent="."]
+unique_name_in_owner = true
+title = "Pack Selected Atlas"
+file_mode = 4
+access = 1
+filters = PackedStringArray("*.webp ; WebP Image")
+current_path = "res://Packed.webp"
+
+[node name="DirDialog" type="FileDialog" parent="."]
+unique_name_in_owner = true
+title = "Open a Directory"
+file_mode = 2
+access = 1

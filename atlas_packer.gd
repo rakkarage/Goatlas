@@ -1,0 +1,1143 @@
+extends Control
+
+## Visual atlas mapper/packer.
+##
+## Scans AtlasTexture .tres files, shows where each slice lives on its source
+## image, and can break slices into their own images or pack selected slices
+## into one shared atlas.
+##
+## DESKTOP BUILD. The tool browses folders on the user's disk and writes
+## .tres / .import files straight back into the scanned project, which a
+## browser sandbox cannot do, so the web export path was removed entirely.
+## Folder picking uses the native OS dialog when the platform has one and
+## falls back to Godot's own filesystem FileDialog when it does not.
+
+#region 📐 Constants
+
+# paths
+const DEFAULT_ROOT := ""
+const DEFAULT_PACK_OUTPUT := "res://Packed.webp"
+const PACK_FILE_NAME := "Packed.webp"
+
+# layout
+const PAD := 24.0
+const GROUP_GAP := 48.0
+const CHECKER_SIZE := 8
+
+# debug
+const VERBOSE := false # true -> spam per-file resolution debug output
+
+# colours
+const CHECKER_A := Color(0.55, 0.55, 0.55, 1.0)
+const CHECKER_B := Color(0.47, 0.47, 0.47, 1.0)
+const COLOR_GROUP_BORDER := Color(0.45, 0.45, 0.5, 1.0)
+const COLOR_GROUP_LABEL := Color(0.9, 0.9, 0.85, 0.9)
+const COLOR_SLICE_FILL := Color(0.2, 0.8, 1.0, 0.08)
+const COLOR_SLICE_LINE := Color(0.2, 0.8, 1.0, 0.55)
+const COLOR_MID_FILL := Color(1.0, 0.75, 0.2, 0.08)
+const COLOR_MID_LINE := Color(1.0, 0.75, 0.2, 0.7)
+const COLOR_SELECTED_FILL := Color(0.3, 1.0, 0.4, 0.18)
+const COLOR_SELECTED_LINE := Color(0.3, 1.0, 0.4, 0.95)
+const COLOR_HOVER_LINE := Color(1.0, 1.0, 1.0, 0.95)
+const COLOR_SLICE_LABEL := Color(1, 1, 1, 0.85)
+
+#endregion
+
+#region 🧠 State
+
+# nodes
+@onready var _root_input: LineEdit = %RootInput
+@onready var _status: TextEdit = %Status
+@onready var _canvas: Control = %Canvas
+@onready var _pack_dialog: FileDialog = %PackDialog
+@onready var _dir_dialog: FileDialog = %DirDialog
+
+# scanned atlas data
+var _groups: Array[Dictionary] = [] # one per source image
+var _entries: Array[Dictionary] = [] # every AtlasTexture slice, in draw order
+var _selected: Dictionary = {} # entry index -> true
+var _hover_index := -1
+var _hover_indices: Array[int] = []
+var _target_group_index := -1
+
+# view
+var _zoom := 1.0
+var _pan := Vector2(24, 24)
+var _panning := false
+var _pan_mouse_origin := Vector2.ZERO
+var _pan_origin := Vector2.ZERO
+var _checker_tex: Texture2D = null
+
+# written this session: the editor cache is stale for these
+var _written_tres: Dictionary = {} # tres_path -> written text
+var _written_images: Dictionary = {} # image path -> true (import may lag/stale)
+
+# Where res:// points for the folder we are scanning.
+# "" means "the project this tool is running in" (editor / in-project use).
+# Otherwise it is an absolute directory on disk: either another Godot project
+# (found via its project.godot) or the scanned folder itself when it is a
+# loose texture folder with no project around it.
+var _res_base := ""
+
+#endregion
+
+#region ♻️ Lifecycle
+
+func _ready() -> void:
+	%Browse.pressed.connect(_on_browse_pressed)
+	%Scan.pressed.connect(_scan)
+	%Fit.pressed.connect(_fit_view)
+	%Unpack.pressed.connect(_unpack_selected)
+	%Pack.pressed.connect(_on_pack_pressed)
+	%Clear.pressed.connect(_clear_selection)
+	_dir_dialog.dir_selected.connect(_on_dir_selected)
+	_pack_dialog.file_selected.connect(_on_pack_file_selected)
+	_canvas.draw.connect(_draw_canvas)
+	_canvas.gui_input.connect(_on_canvas_gui_input)
+	_canvas.resized.connect(_canvas.queue_redraw)
+	_pack_dialog.current_path = DEFAULT_PACK_OUTPUT
+	_apply_cli_root()
+	_scan()
+
+func _apply_cli_root() -> void:
+	# Launch straight into a folder:
+	#   AtlasPacker --root /path/to/project
+	#   AtlasPacker /path/to/project
+	var args := OS.get_cmdline_user_args()
+	if args.is_empty():
+		args = OS.get_cmdline_args()
+		if args.size() > 0:
+			args = args.slice(1) # drop the executable path
+	for i in args.size():
+		var a := String(args[i])
+		if a == "--root" or a == "-r":
+			if i + 1 < args.size():
+				_root_input.text = String(args[i + 1])
+				return
+			continue
+		if a.begins_with("--root="):
+			_root_input.text = a.substr(a.find("=") + 1)
+			return
+		if not a.begins_with("-"):
+			_root_input.text = a
+			return
+
+func _on_browse_pressed() -> void:
+	var current := _root_input.text.strip_edges()
+	if current == "":
+		current = DEFAULT_ROOT
+	# Native OS folder picker on desktop.
+	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
+		var start := _scan_root_dir()
+		if start == "":
+			start = _abs_path("res://")
+		DisplayServer.file_dialog_show("Open a Directory", start, "", false, DisplayServer.FILE_DIALOG_MODE_OPEN_DIR, [], _on_native_dir_selected)
+		return
+	# Fallback: Godot's own FileDialog in filesystem access mode.
+	if current != "":
+		var abs_current := _abs_path(current)
+		if DirAccess.dir_exists_absolute(abs_current):
+			_dir_dialog.current_dir = abs_current
+	_dir_dialog.popup_centered()
+
+func _on_native_dir_selected(status: bool, selected_paths: PackedStringArray, _selected_filter_index: int) -> void:
+	if not status or selected_paths.is_empty():
+		return
+	_on_dir_selected(selected_paths[0])
+
+func _on_dir_selected(dir: String) -> void:
+	var localized := ProjectSettings.localize_path(dir)
+	_root_input.text = localized if localized.begins_with("res://") else dir
+	_scan()
+
+#endregion
+
+#region 🔍 Scan
+
+func _scan() -> void:
+	_groups.clear()
+	_entries.clear()
+	_selected.clear()
+	_hover_index = -1
+	_hover_indices.clear()
+	_target_group_index = -1
+
+	var root := _root_input.text.strip_edges()
+	if root == "":
+		root = DEFAULT_ROOT
+	if root == "":
+		_status.text = "Pick a root folder to scan."
+		_canvas.queue_redraw()
+		return
+	_res_base = _resolve_res_base(root)
+	var tres_paths := _list_tres_files(root)
+	var by_source: Dictionary = {}
+
+	# First pass: collect AtlasTexture entries and mark mid-level textures.
+	#
+	# NOTE: the entries are read with _read_atlas_entry(), which parses the .tres
+	# text from disk (and from the in-memory overrides we just wrote). Going
+	# through ResourceLoader here would resolve the atlas chain through the
+	# engine resource cache, where a freshly re-written parent .tres is still
+	# the stale instance pointing at the old atlas -- so sub-atlas slices kept
+	# being drawn on the old atlas until the tool was reopened.
+	var raw: Array[Dictionary] = []
+	for path in tres_paths:
+		var entry := _read_atlas_entry(path)
+		if entry.is_empty():
+			continue
+		raw.append(entry)
+
+	# Mark mids and child counts.
+	#
+	# Keys are resolved to absolute paths: a child's atlas ref is written as
+	# res://something.tres while the parent's own path may be an absolute
+	# folder path, so comparing the raw strings would miss every mid-level
+	# atlas when scanning a folder outside the running project.
+	var child_count: Dictionary = {}
+	for item in raw:
+		var parent_path: String = item["parent_path"]
+		child_count[_abs_path(parent_path)] = int(child_count.get(_abs_path(parent_path), 0)) + 1
+	for item in raw:
+		var path: String = item["tres_path"]
+		item["children"] = int(child_count.get(_abs_path(path), 0))
+		item["is_mid"] = int(item["children"]) > 0
+
+	for item in raw:
+		var source_path: String = item["source_image_path"]
+		if not by_source.has(source_path):
+			by_source[source_path] = []
+		(by_source[source_path] as Array).append(item)
+
+	var x := 0.0
+	var keys := by_source.keys()
+	keys.sort()
+	for key in keys:
+		var items: Array = by_source[key]
+		items.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+			var ra: Rect2i = a["region"]
+			var rb: Rect2i = b["region"]
+			if ra.position.y != rb.position.y:
+				return ra.position.y < rb.position.y
+			if ra.position.x != rb.position.x:
+				return ra.position.x < rb.position.x
+			return String(a["name"]) < String(b["name"])
+		)
+		var source_key := String(key)
+		var loaded_group := _load_group_texture(source_key)
+		var tex: Texture2D = loaded_group["texture"]
+		var tex_size: Vector2i = loaded_group["size"]
+		if tex_size == Vector2i.ZERO:
+			# Fallback: derive size from max region.
+			for item in items:
+				var r: Rect2i = item["region"]
+				tex_size.x = maxi(tex_size.x, r.position.x + r.size.x)
+				tex_size.y = maxi(tex_size.y, r.position.y + r.size.y)
+		var group := {
+			"image_path": source_key,
+			"texture": tex,
+			"size": tex_size,
+			"pos": Vector2(x, 0),
+			"entries": items,
+		}
+		_groups.append(group)
+		for item in items:
+			item["group_index"] = _groups.size() - 1
+			item["index"] = _entries.size()
+			_entries.append(item)
+		x += float(tex_size.x) + GROUP_GAP
+
+	var base_note := ""
+	if _res_base != "":
+		base_note = " | res:// maps to %s" % _res_base
+	_status.text = "Scanned %d AtlasTexture(s) across %d source image(s). Root: %s%s | written overrides: %d" % [_entries.size(), _groups.size(), root, base_note, _written_tres.size()]
+	_fit_view()
+
+func _load_group_texture(source_key: String) -> Dictionary:
+	# Returns {texture, size} for one source image.
+	# A file written during this session may not be imported yet (or its
+	# imported .ctex may still be the previous version), so prefer the raw
+	# file for those; otherwise use the imported texture as usual.
+	# When res:// points at another project, load() would look in the wrong
+	# place, so the raw file is read directly.
+	if _res_base == "" and not _is_fresh_image(source_key) and source_key.begins_with("res://"):
+		var loaded := load(source_key)
+		if loaded is Texture2D:
+			var tex := loaded as Texture2D
+			return {"texture": tex, "size": tex.get_size()}
+	# Not imported yet (or external project): read the raw file directly.
+	var image := _load_raw_image(source_key)
+	if image != null:
+		return {"texture": ImageTexture.create_from_image(image), "size": image.get_size()}
+	return {"texture": null, "size": Vector2i.ZERO}
+
+#endregion
+
+#region 🎨 Canvas drawing
+
+func _fit_view() -> void:
+	if _groups.is_empty():
+		_zoom = 1.0
+		_pan = Vector2(24, 24)
+		_canvas.queue_redraw()
+		return
+	var bounds := _content_bounds()
+	var view_size: Vector2 = _canvas.size
+	if view_size.x <= 10 or view_size.y <= 10:
+		view_size = Vector2(800, 600)
+	var zx: float = (view_size.x - PAD * 2.0) / maxf(bounds.size.x, 1.0)
+	var zy: float = (view_size.y - PAD * 2.0) / maxf(bounds.size.y, 1.0)
+	_zoom = clampf(minf(zx, zy), 0.05, 8.0)
+	_pan = - bounds.position * _zoom + Vector2(PAD, PAD)
+	_canvas.queue_redraw()
+
+func _content_bounds() -> Rect2:
+	var has := false
+	var rect := Rect2()
+	for group in _groups:
+		var pos: Vector2 = group["pos"]
+		var group_size: Vector2i = group["size"]
+		var r := Rect2(pos, Vector2(group_size))
+		rect = r if not has else rect.merge(r)
+		has = true
+	return rect if has else Rect2(0, 0, 1, 1)
+
+func _draw_checker(rect: Rect2) -> void:
+	if _checker_tex == null:
+		var img := Image.create_empty(CHECKER_SIZE * 2, CHECKER_SIZE * 2, false, Image.FORMAT_RGBA8)
+		img.fill(CHECKER_A)
+		img.fill_rect(Rect2i(0, 0, CHECKER_SIZE, CHECKER_SIZE), CHECKER_B)
+		img.fill_rect(Rect2i(CHECKER_SIZE, CHECKER_SIZE, CHECKER_SIZE, CHECKER_SIZE), CHECKER_B)
+		_checker_tex = ImageTexture.create_from_image(img)
+	_canvas.draw_texture_rect(_checker_tex, rect, true)
+
+func _draw_canvas() -> void:
+	var font := get_theme_default_font()
+	var font_size := get_theme_default_font_size()
+	for gi in _groups.size():
+		var group: Dictionary = _groups[gi]
+		var pos: Vector2 = group["pos"]
+		var group_size: Vector2i = group["size"]
+		var rect := Rect2(_to_view(pos), Vector2(group_size) * _zoom)
+		_draw_checker(rect)
+		var tex: Texture2D = group["texture"]
+		if tex != null:
+			_canvas.draw_texture_rect(tex, rect, false)
+		var border_col := COLOR_GROUP_BORDER
+		var border_w := 1.0
+		if gi == _target_group_index:
+			border_col = Color(1.0, 0.9, 0.2, 0.95)
+			border_w = 3.0
+		_canvas.draw_rect(rect, border_col, false, border_w)
+
+		var label := "%s  (%d x %d)" % [String(group["image_path"]).get_file(), group_size.x, group_size.y]
+		_canvas.draw_string(font, rect.position + Vector2(2, -4), label, HORIZONTAL_ALIGNMENT_LEFT, -1, mini(font_size, 14), COLOR_GROUP_LABEL)
+
+		for item in group["entries"]:
+			var idx: int = item["index"]
+			var r: Rect2i = item["region"]
+			var item_rect := Rect2(_to_view(pos + Vector2(r.position)), Vector2(r.size) * _zoom)
+			var is_sel := _selected.has(idx)
+			var is_hover := _hover_indices.has(idx)
+			var is_mid: bool = item["is_mid"]
+			var fill := COLOR_SLICE_FILL
+			var line := COLOR_SLICE_LINE
+			if is_mid:
+				fill = COLOR_MID_FILL
+				line = COLOR_MID_LINE
+			if is_sel:
+				fill = COLOR_SELECTED_FILL
+				line = COLOR_SELECTED_LINE
+			if is_hover:
+				line = COLOR_HOVER_LINE
+			_canvas.draw_rect(item_rect, fill, true)
+			_canvas.draw_rect(item_rect, line, false, 2.0 if (is_sel or is_hover) else 1.0)
+
+			if _zoom >= 0.35:
+				var item_name: String = item["name"]
+				var max_chars := maxi(4, int(item_rect.size.x / 7.0))
+				if item_name.length() > max_chars:
+					item_name = item_name.substr(0, max_chars - 1) + "…"
+				_canvas.draw_string(font, item_rect.position + Vector2(2, 12), item_name, HORIZONTAL_ALIGNMENT_LEFT, maxf(item_rect.size.x - 4, 0), mini(font_size, 12), COLOR_SLICE_LABEL)
+
+	# Hover info overlay (all slices under cursor, topmost first).
+	if not _hover_indices.is_empty():
+		var lines: Array[String] = []
+		for n in _hover_indices.size():
+			var idx: int = _hover_indices[n]
+			if idx < 0 or idx >= _entries.size():
+				continue
+			var item: Dictionary = _entries[idx]
+			var kind := "mid" if bool(item["is_mid"]) else "leaf"
+			if n > 0:
+				lines.append("---")
+			lines.append("%s (%s)" % [item["name"], kind])
+			lines.append(String(item["tres_path"]))
+			lines.append("region %s  size %s  children %d" % [item["region"], item["size"], item["children"]])
+		_draw_info_box("\n".join(lines), font, font_size)
+
+func _draw_info_box(text: String, font: Font, font_size: int) -> void:
+	var pad := 8.0
+	var lines := text.split("\n")
+	var width := 0.0
+	for line in lines:
+		width = maxf(width, font.get_string_size(line, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x)
+	var height := float(lines.size()) * (float(font_size) + 4.0)
+	var rect := Rect2(Vector2(10, _canvas.size.y - height - pad * 2 - 10), Vector2(width + pad * 2, height + pad * 2))
+	_canvas.draw_rect(rect, Color(0, 0, 0, 0.75), true)
+	_canvas.draw_rect(rect, Color(1, 1, 1, 0.2), false, 1.0)
+	var y := rect.position.y + pad + float(font_size)
+	for line in lines:
+		_canvas.draw_string(font, Vector2(rect.position.x + pad, y), line, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, Color(1, 1, 1, 0.95))
+		y += float(font_size) + 4.0
+
+func _to_view(world: Vector2) -> Vector2:
+	return world * _zoom + _pan
+
+func _from_view(view: Vector2) -> Vector2:
+	return (view - _pan) / maxf(_zoom, 0.001)
+
+#endregion
+
+#region 🕹️ Input
+
+func _on_canvas_gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index == MOUSE_BUTTON_WHEEL_UP and mb.pressed:
+			_zoom_at(mb.position, 1.1)
+		elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN and mb.pressed:
+			_zoom_at(mb.position, 1.0 / 1.1)
+		elif mb.button_index == MOUSE_BUTTON_MIDDLE:
+			_panning = mb.pressed
+			_pan_mouse_origin = mb.position
+			_pan_origin = _pan
+		elif mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
+			_handle_click(mb.position, mb.shift_pressed or mb.ctrl_pressed)
+	elif event is InputEventMouseMotion:
+		var mm := event as InputEventMouseMotion
+		if _panning:
+			_pan = _pan_origin + (mm.position - _pan_mouse_origin)
+			_canvas.queue_redraw()
+		else:
+			var new_hovers := _entries_at(mm.position)
+			var new_hover := new_hovers[0] if not new_hovers.is_empty() else -1
+			if new_hover != _hover_index or new_hovers != _hover_indices:
+				_hover_index = new_hover
+				_hover_indices = new_hovers
+				_canvas.queue_redraw()
+
+func _zoom_at(view_pos: Vector2, factor: float) -> void:
+	var old_world := _from_view(view_pos)
+	_zoom = clampf(_zoom * factor, 0.05, 16.0)
+	_pan = view_pos - old_world * _zoom
+	_canvas.queue_redraw()
+
+func _handle_click(view_pos: Vector2, additive: bool) -> void:
+	var idx := _entry_at(view_pos)
+	if idx >= 0:
+		if not additive:
+			_selected.clear()
+		if additive and _selected.has(idx):
+			_selected.erase(idx)
+		else:
+			_selected[idx] = true
+		_status.text = "Selected %d slice(s). Middle-drag pan, wheel zoom. Click empty group area to set Pack target." % _selected.size()
+	else:
+		# No entry: check if inside any group -> set as target
+		var world := _from_view(view_pos)
+		var found := -1
+		for gi in _groups.size():
+			var g: Dictionary = _groups[gi]
+			var gpos: Vector2 = g["pos"]
+			var gsz: Vector2i = g["size"]
+			var grect := Rect2(gpos, Vector2(gsz))
+			if grect.has_point(world):
+				found = gi
+				break
+		if found >= 0:
+			_target_group_index = found
+			_status.text = "Pack target set to: %s (click slices to select, Pack appends into target). Clear with Clear button." % String(_groups[found]["image_path"]).get_file()
+		else:
+			_status.text = "Clicked empty space. Click a slice to select, or click inside a group image to set Pack target."
+	_canvas.queue_redraw()
+
+func _entry_at(view_pos: Vector2) -> int:
+	var hits := _entries_at(view_pos)
+	return hits[0] if not hits.is_empty() else -1
+
+func _entries_at(view_pos: Vector2) -> Array[int]:
+	# Topmost-drawn (later) first.
+	var out: Array[int] = []
+	for i in range(_entries.size() - 1, -1, -1):
+		var item: Dictionary = _entries[i]
+		var group: Dictionary = _groups[item["group_index"]]
+		var pos: Vector2 = group["pos"]
+		var r: Rect2i = item["region"]
+		var rect := Rect2(_to_view(pos + Vector2(r.position)), Vector2(r.size) * _zoom)
+		if rect.has_point(view_pos):
+			out.append(i)
+	return out
+
+#endregion
+
+#region 🔖 Selection
+
+func _clear_selection() -> void:
+	_selected.clear()
+	_target_group_index = -1
+	_status.text = "Selection and Pack target cleared."
+	_canvas.queue_redraw()
+
+func _selected_entries() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for key in _selected.keys():
+		var idx := int(key)
+		if idx >= 0 and idx < _entries.size():
+			out.append(_entries[idx])
+	out.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a["index"]) < int(b["index"]))
+	return out
+
+#endregion
+
+#region ✂️ Unpack
+
+func _unpack_selected() -> void:
+	var items := _selected_entries()
+	if items.is_empty():
+		_status.text = "Unpack: nothing selected."
+		return
+
+	var wrote := 0
+	for item in items:
+		var tres_path: String = item["tres_path"]
+		var tres_uid := _uid_for_path(tres_path)
+		var source_path: String = item["source_image_path"]
+		var region: Rect2i = item["region"]
+		var source_image := _load_image(source_path)
+		if source_image == null:
+			_status.text = "Unpack: missing source image %s" % source_path
+			return
+		if not _region_fits(source_image, region):
+			_status.text = "Unpack: region %s outside %s for %s" % [region, source_path, tres_path]
+			return
+		var piece := source_image.get_region(region)
+		var out_dir := source_path.get_base_dir()
+		var out_name := String(item["name"])
+		var out_path := out_dir.path_join("%s.webp" % out_name)
+		# Disambiguate if a different slice would overwrite the same filename.
+		if FileAccess.file_exists(_abs_path(out_path)):
+			var conflict := false
+			for other in items:
+				if other != item and String(other["name"]) == out_name:
+					conflict = true
+					break
+			if conflict:
+				out_path = out_dir.path_join("%s_%s.webp" % [out_name, String(item["index"])])
+		var save_err := piece.save_webp(_abs_path(out_path), false, 1.0)
+		if save_err != OK:
+			_status.text = "Unpack: could not save %s (%s)" % [out_path, error_string(save_err)]
+			return
+		_forge_import(out_path, source_path)
+		var tex_uid := _uid_or_empty(out_path)
+		var tres_text := _make_atlas_tres(tres_uid, tex_uid, out_path, Rect2i(Vector2i.ZERO, region.size))
+		if _write_text_file(tres_path, tres_text):
+			wrote += 1
+		_mark_written_image(out_path)
+		print("Unpack: %s -> %s" % [tres_path, out_path])
+
+	call_deferred("_refresh_after_write", "Unpack: processed %d slice(s), rewrote %d .tres file(s)." % [items.size(), wrote])
+
+#endregion
+
+#region 📦 Pack
+
+func _on_pack_pressed() -> void:
+	var items := _selected_entries()
+	if items.is_empty():
+		_status.text = "Pack: nothing selected."
+		return
+	if _target_group_index >= 0 and _target_group_index < _groups.size():
+		var target_path: String = String(_groups[_target_group_index]["image_path"])
+		_status.text = "Packing into target group: %s ..." % target_path.get_file()
+		_pack_selected(target_path)
+		return
+	var default_path := _default_pack_path()
+	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
+		DisplayServer.file_dialog_show("Pack Selected Atlas", default_path.get_base_dir(), PACK_FILE_NAME, false, DisplayServer.FILE_DIALOG_MODE_SAVE_FILE, PackedStringArray(["*.webp ; WebP Image"]), _on_native_pack_file_selected)
+		return
+	_pack_dialog.current_path = default_path
+	_pack_dialog.popup_centered()
+
+func _on_native_pack_file_selected(status: bool, selected_paths: PackedStringArray, _selected_filter_index: int) -> void:
+	if not status or selected_paths.is_empty():
+		return
+	_on_pack_file_selected(selected_paths[0])
+
+func _on_pack_file_selected(out_path: String) -> void:
+	if not out_path.begins_with("res://"):
+		var localized := ProjectSettings.localize_path(out_path)
+		if localized.begins_with("res://"):
+			out_path = localized
+	_pack_selected(out_path)
+
+func _default_pack_path() -> String:
+	# Save next to the folder being scanned, not next to the executable: in a
+	# standalone build res:// is the app folder, which is usually not writable.
+	var base := _scan_root_dir()
+	if base == "":
+		base = OS.get_user_data_dir()
+	if base.begins_with("res://"):
+		base = _abs_path(base)
+	return base.path_join(PACK_FILE_NAME)
+
+func _scan_root_dir() -> String:
+	var root := _root_input.text.strip_edges()
+	if root == "":
+		return ""
+	if root.begins_with("res://"):
+		return _res_base if _res_base != "" else ProjectSettings.globalize_path("res://")
+	return root
+
+func _pack_selected(out_path: String) -> void:
+	var items := _selected_entries()
+	if items.is_empty():
+		_status.text = "Pack: nothing selected."
+		return
+	if out_path.strip_edges() == "":
+		out_path = DEFAULT_PACK_OUTPUT
+	out_path = out_path.strip_edges()
+
+	# Load pixels for each selected entry.
+	var packed_items: Array[Dictionary] = []
+	for item in items:
+		var source_image := _load_image(String(item["source_image_path"]))
+		if source_image == null:
+			_status.text = "Pack: missing source image %s" % item["source_image_path"]
+			return
+		var region: Rect2i = item["region"]
+		if not _region_fits(source_image, region):
+			_status.text = "Pack: region %s outside %s for %s" % [region, item["source_image_path"], item["tres_path"]]
+			return
+		packed_items.append({
+			"item": item,
+			"image": source_image.get_region(region),
+			"size": region.size,
+		})
+
+	# Check if packing into an existing group sheet (attach-back anchor)
+	var target_group: Dictionary = {}
+	for g in _groups:
+		if String(g.get("image_path", "")) == out_path or _abs_path(String(g.get("image_path", ""))) == _abs_path(out_path):
+			target_group = g
+			break
+
+	var canvas: Image
+	var append_y := 0
+	var max_w := 1024
+	if not target_group.is_empty():
+		# Append into existing sheet
+		var existing := _load_image(String(target_group.get("image_path", out_path)))
+		if existing != null:
+			canvas = existing.duplicate()
+			append_y = canvas.get_height()
+			max_w = maxi(canvas.get_width(), 1024)
+		else:
+			var sz: Vector2i = target_group.get("size", Vector2i(1024, 1024))
+			canvas = Image.create_empty(maxi(sz.x, 1024), maxi(sz.y, 1), false, Image.FORMAT_RGBA8)
+			canvas.fill(Color(0, 0, 0, 0))
+			append_y = 0
+			max_w = maxi(sz.x, 1024)
+	else:
+		canvas = null
+
+	if canvas == null:
+		# New sheet
+		var placement := _shelf_pack(packed_items, 1024)
+		var sheet_size: Vector2i = placement["size"]
+		var rects_new: Array = placement["rects"]
+		canvas = Image.create_empty(sheet_size.x, sheet_size.y, false, Image.FORMAT_RGBA8)
+		canvas.fill(Color(0, 0, 0, 0))
+		for i in packed_items.size():
+			var dst: Rect2i = rects_new[i]
+			var img: Image = packed_items[i]["image"]
+			canvas.blit_rect(img, Rect2i(Vector2i.ZERO, img.get_size()), dst.position)
+		# save new
+		var abs_out_new := _abs_path(out_path)
+		var out_dir_new := abs_out_new.get_base_dir()
+		if not DirAccess.dir_exists_absolute(out_dir_new):
+			DirAccess.make_dir_recursive_absolute(out_dir_new)
+		var save_err_new := canvas.save_webp(abs_out_new, false, 1.0)
+		if save_err_new != OK:
+			_status.text = "Pack: could not save %s (%s)" % [out_path, error_string(save_err_new)]
+			return
+		_mark_written_image(out_path)
+		_forge_import(out_path, String(packed_items[0]["item"]["source_image_path"]))
+		var tex_uid_new := _uid_or_empty(out_path)
+		var wrote_new := 0
+		for i in packed_items.size():
+			var item2: Dictionary = packed_items[i]["item"]
+			var dst2: Rect2i = rects_new[i]
+			var tres_uid2 := _uid_for_path(String(item2["tres_path"]))
+			var tres_text2 := _make_atlas_tres(tres_uid2, tex_uid_new, out_path, dst2)
+			if _write_text_file(String(item2["tres_path"]), tres_text2):
+				wrote_new += 1
+		call_deferred("_refresh_after_write", "Pack: wrote %s (%dx%d), rewrote %d/%d .tres file(s)." % [out_path, sheet_size.x, sheet_size.y, wrote_new, packed_items.size()])
+		print("Pack complete: %s" % out_path)
+		return
+
+	# Append into existing canvas
+	var placement2 := _shelf_pack(packed_items, max_w)
+	var rects2: Array = placement2["rects"]
+	# Offset rects by append_y
+	var new_h := maxi(canvas.get_height(), append_y + int(placement2["size"].y))
+	if new_h > canvas.get_height():
+		var grown := Image.create_empty(canvas.get_width(), new_h, false, Image.FORMAT_RGBA8)
+		grown.fill(Color(0, 0, 0, 0))
+		grown.blit_rect(canvas, Rect2i(Vector2i(0, 0), canvas.get_size()), Vector2i(0, 0))
+		canvas = grown
+	for i in packed_items.size():
+		var dst3: Rect2i = rects2[i]
+		dst3.position.y += append_y
+		var img3: Image = packed_items[i]["image"]
+		canvas.blit_rect(img3, Rect2i(Vector2i.ZERO, img3.get_size()), dst3.position)
+	var abs_out2 := _abs_path(out_path)
+	var save_err2 := canvas.save_webp(abs_out2, false, 1.0)
+	if save_err2 != OK:
+		_status.text = "Pack: could not save %s (%s)" % [out_path, error_string(save_err2)]
+		return
+	_mark_written_image(out_path)
+	var tex_uid2 := _uid_or_empty(out_path)
+	if tex_uid2 == "":
+		tex_uid2 = _uid_for_path(out_path)
+	var wrote2 := 0
+	for i in packed_items.size():
+		var item3: Dictionary = packed_items[i]["item"]
+		var dst4: Rect2i = rects2[i]
+		dst4.position.y += append_y
+		var tres_uid3 := _uid_for_path(String(item3["tres_path"]))
+		var tres_text3 := _make_atlas_tres(tres_uid3, tex_uid2, out_path, dst4)
+		if _write_text_file(String(item3["tres_path"]), tres_text3):
+			wrote2 += 1
+	call_deferred("_refresh_after_write", "Pack: appended to %s, rewrote %d/%d .tres file(s)." % [out_path, wrote2, packed_items.size()])
+	print("Pack appended: %s" % out_path)
+
+func _shelf_pack(items: Array[Dictionary], max_width: int) -> Dictionary:
+	var x := 0
+	var y := 0
+	var shelf_h := 0
+	var used_w := 0
+	var rects: Array = []
+	for entry in items:
+		var item_size: Vector2i = entry["size"]
+		var w: int = maxi(item_size.x, 1)
+		var h: int = maxi(item_size.y, 1)
+		if x > 0 and x + w > max_width:
+			y += shelf_h
+			x = 0
+			shelf_h = 0
+		rects.append(Rect2i(x, y, w, h))
+		x += w
+		shelf_h = maxi(shelf_h, h)
+		used_w = maxi(used_w, x)
+	var total_h := y + shelf_h
+	# Round to a small margin; keep deterministic.
+	return {"size": Vector2i(maxi(used_w, 1), maxi(total_h, 1)), "rects": rects}
+
+#endregion
+
+#region 📄 .tres reading
+
+func _read_atlas_entry(path: String) -> Dictionary:
+	# Prefer on-disk text parsing so a just-written .tres is seen immediately
+	# (ResourceLoader may be cached or fail when new image deps aren't imported yet).
+	var entry := _read_atlas_entry_from_text(path)
+	if not entry.is_empty():
+		return entry
+	# Fallback: ResourceLoader (current project only). Skip non-AtlasTexture files.
+	var text := _get_tres_text(path)
+	if _res_base != "" or text == "" or not text.begins_with('[gd_resource type="AtlasTexture"'):
+		return {}
+	var res := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE)
+	var at: AtlasTexture = res as AtlasTexture if res is AtlasTexture else null
+	if at == null or at.atlas == null:
+		return {}
+	var root_tex := at.atlas
+	var region := Rect2i(at.region.position, at.region.size)
+	var guard := 0
+	while root_tex is AtlasTexture and guard < 16:
+		var parent := root_tex as AtlasTexture
+		region.position += Vector2i(parent.region.position)
+		if region.size.x <= 0 or region.size.y <= 0:
+			region.size = Vector2i(parent.region.size)
+		root_tex = parent.atlas
+		guard += 1
+	if root_tex == null:
+		return {}
+	var source_path := String(root_tex.resource_path)
+	if source_path == "":
+		source_path = "<embedded:%s>" % path
+	return _make_entry(path, source_path, region, String((at.atlas as Resource).resource_path) if at.atlas is Resource else "")
+
+func _read_atlas_entry_from_text(path: String) -> Dictionary:
+	var text := _get_tres_text(path)
+	if text == "" or not text.begins_with("[gd_resource type=\"AtlasTexture\""):
+		return {}
+	var region := _parse_rect2i(text, "region")
+	var atlas_ref := _parse_ext_resource_ref(text, "atlas")
+	if atlas_ref == "":
+		return {}
+	var source_path := atlas_ref
+	var parent_path := atlas_ref
+	var guard := 0
+	while source_path.ends_with(".tres") and guard < 16:
+		var parent_text := _get_tres_text(source_path)
+		if parent_text == "" or not parent_text.contains("type=\"AtlasTexture\""):
+			break
+		var parent_region := _parse_rect2i(parent_text, "region")
+		region.position += parent_region.position
+		if region.size.x <= 0 or region.size.y <= 0:
+			region.size = parent_region.size
+		var next_ref := _parse_ext_resource_ref(parent_text, "atlas")
+		if next_ref == "" or next_ref == source_path:
+			break
+		source_path = next_ref
+		guard += 1
+	return _make_entry(path, source_path, region, parent_path)
+
+func _make_entry(path: String, source_path: String, region: Rect2i, parent_path: String) -> Dictionary:
+	# Single place that builds an entry, so the text reader and the
+	# ResourceLoader fallback always produce the same shape.
+	return {
+		"tres_path": path,
+		"tres_uid": _uid_for_path(path),
+		"name": path.get_file().get_basename(),
+		"source_image_path": source_path,
+		"region": region,
+		"size": region.size,
+		"is_mid": false,
+		"children": 0,
+		"parent_path": parent_path,
+	}
+
+func _parse_rect2i(text: String, key: String) -> Rect2i:
+	# Anchor on a line start so "margin_region = Rect2(" cannot match "region".
+	var needle := "\n" + key + " = Rect2("
+	var pos := text.find(needle)
+	if pos < 0:
+		needle = "\n" + key + "=Rect2("
+		pos = text.find(needle)
+	if pos < 0:
+		return Rect2i()
+	var start := pos + needle.length()
+	var end := text.find(")", start)
+	if end < 0:
+		return Rect2i()
+	var parts := text.substr(start, end - start).split(",")
+	if parts.size() < 4:
+		return Rect2i()
+	return Rect2i(int(float(parts[0].strip_edges())), int(float(parts[1].strip_edges())), int(float(parts[2].strip_edges())), int(float(parts[3].strip_edges())))
+
+func _parse_ext_resource_ref(text: String, prop_name: String) -> String:
+	# Anchor on a line start so only a real property assignment is matched.
+	var needle := "\n" + prop_name + " = ExtResource(\""
+	var pos := text.find(needle)
+	if pos < 0:
+		# try without spaces
+		needle = "\n" + prop_name + "=ExtResource(\""
+		pos = text.find(needle)
+	if pos < 0:
+		return ""
+	var start := pos + needle.length()
+	var end := text.find("\"", start)
+	if end < 0:
+		return ""
+	var ref_id := text.substr(start, end - start)
+
+	# Find ext_resource line containing this id.
+	for line in text.split("\n"):
+		if not line.begins_with("[ext_resource"):
+			continue
+		if not line.contains('id="%s"' % ref_id):
+			continue
+		var path_needle := 'path="'
+		var p := line.find(path_needle)
+		if p < 0:
+			continue
+		var ps := p + path_needle.length()
+		var pe := line.find('"', ps)
+		if pe < 0:
+			continue
+		return line.substr(ps, pe - ps)
+	return ""
+
+func _list_tres_files(root: String) -> Array[String]:
+	var out: Array[String] = []
+	_walk_tres(root, out)
+	out.sort()
+	return out
+
+func _walk_tres(path: String, out: Array[String]) -> void:
+	# Accept res:// paths and filesystem paths.
+	if FileAccess.file_exists(_abs_path(path)) and path.ends_with(".tres"):
+		out.append(path)
+		return
+	var dir := DirAccess.open(path)
+	if dir == null:
+		return
+	dir.list_dir_begin()
+	var entry_name := dir.get_next()
+	while entry_name != "":
+		if entry_name.begins_with("."):
+			entry_name = dir.get_next()
+			continue
+		var child := path.path_join(entry_name) if not path.ends_with("/") else path + entry_name
+		if dir.current_is_dir():
+			_walk_tres(child, out)
+		elif entry_name.ends_with(".tres"):
+			out.append(child)
+		entry_name = dir.get_next()
+	dir.list_dir_end()
+
+#endregion
+
+#region 💾 File IO
+
+func _resolve_res_base(root: String) -> String:
+	# Decide what res:// means for the folder we are scanning.
+	#  - scanning inside the project this tool runs in  -> "" (use the engine's res://)
+	#  - scanning another Godot project                    -> that project's directory
+	#  - scanning a loose folder with no project around it -> the folder itself
+	var abs_root := ProjectSettings.globalize_path(root) if root.begins_with("res://") else root
+	abs_root = abs_root.simplify_path()
+	var current_base := ProjectSettings.globalize_path("res://").simplify_path()
+	var cur := abs_root
+	if FileAccess.file_exists(cur):
+		cur = cur.get_base_dir()
+	while cur != "" and cur != cur.get_base_dir():
+		if FileAccess.file_exists(cur.path_join("project.godot")):
+			if cur != current_base:
+				return cur
+			return ""
+		cur = cur.get_base_dir()
+	# No project.godot anywhere above the folder: treat the folder itself as
+	# the res:// root so res:// references inside its .tres files resolve.
+	return abs_root
+
+func _abs_path(path: String) -> String:
+	if path.begins_with("res://"):
+		if _res_base != "":
+			return _res_base.path_join(path.substr(6))
+		return ProjectSettings.globalize_path(path)
+	return path
+
+func _load_image(path: String) -> Image:
+	if path == "" or path.begins_with("<embedded"):
+		return null
+	# A file written during this session may not be imported yet, or its
+	# imported .ctex may still hold the previous version. Read those straight
+	# from disk so the pixels match what was actually written.
+	if _is_fresh_image(path):
+		var fresh := _load_raw_image(path)
+		if fresh != null:
+			return fresh
+	# Try loading as texture resource first (handles imported assets).
+	# Skip ResourceLoader for external projects: res:// maps to the scanned project.
+	if _res_base == "" and path.begins_with("res://"):
+		var tex := load(path)
+		if tex is Texture2D:
+			var img := (tex as Texture2D).get_image()
+			if img != null:
+				if img.is_compressed():
+					if img.decompress() != OK:
+						return null
+				if img.get_format() != Image.FORMAT_RGBA8:
+					img.convert(Image.FORMAT_RGBA8)
+				return img
+	return _load_raw_image(path)
+
+func _load_raw_image(path: String) -> Image:
+	var image := Image.new()
+	if image.load(_abs_path(path)) != OK:
+		return null
+	if image.is_compressed():
+		if image.decompress() != OK:
+			return null
+	if image.get_format() != Image.FORMAT_RGBA8:
+		image.convert(Image.FORMAT_RGBA8)
+	return image
+
+func _is_fresh_image(path: String) -> bool:
+	if _written_images.has(path):
+		return true
+	return _written_images.has(_abs_path(path))
+
+func _mark_written_image(path: String) -> void:
+	_written_images[path] = true
+	_written_images[_abs_path(path)] = true
+
+func _region_fits(image: Image, region: Rect2i) -> bool:
+	var image_size := image.get_size()
+	return region.position.x >= 0 and region.position.y >= 0 \
+		and region.end.x <= image_size.x and region.end.y <= image_size.y
+
+func _uid_for_path(path: String) -> String:
+	var id := ResourceLoader.get_resource_uid(path)
+	if id != ResourceUID.INVALID_ID:
+		return ResourceUID.id_to_text(id)
+	# Standalone builds (and projects other than the running one) have no uid
+	# cache for the scanned project, so fall back to the uid already stored in
+	# the file header. Keeping it means Godot does not re-link the resource.
+	return _uid_from_tres_text(path)
+
+func _uid_from_tres_text(path: String) -> String:
+	var text := _get_tres_text(path)
+	if text == "":
+		return ""
+	var m := RegEx.create_from_string('uid="(uid://[^"]+)"').search(text)
+	if m == null:
+		return ""
+	return m.get_string(1)
+
+func _uid_or_empty(path: String) -> String:
+	# After writing a new image, UID may not exist until import. Return "" if unknown.
+	var uid := _uid_for_path(path)
+	if uid != "":
+		return uid
+	# Fallback: read from forged .import sidecar.
+	var text := _read_text(_abs_path(path) + ".import")
+	if text == "":
+		return ""
+	var m := RegEx.create_from_string('(?m)^uid="([^"]+)"').search(text)
+	return m.get_string(1) if m != null else ""
+
+func _make_atlas_tres(tres_uid: String, tex_uid: String, tex_path: String, region: Rect2i) -> String:
+	var header := '[gd_resource type="AtlasTexture" format=3'
+	if tres_uid != "":
+		header += ' uid="%s"' % tres_uid
+	header += "]\n\n"
+	var ext := ""
+	if tex_uid != "":
+		ext = '[ext_resource type="Texture2D" uid="%s" path="%s" id="1_atlas"]' % [tex_uid, tex_path]
+	else:
+		ext = '[ext_resource type="Texture2D" path="%s" id="1_atlas"]' % tex_path
+	return "%s%s\n\n[resource]\natlas = ExtResource(\"1_atlas\")\nregion = Rect2(%d, %d, %d, %d)\n" % [
+		header,
+		ext,
+		region.position.x,
+		region.position.y,
+		region.size.x,
+		region.size.y,
+	]
+
+func _get_tres_text(path: String) -> String:
+	if _written_tres.has(path):
+		if VERBOSE:
+			print("AtlasPacker: override hit for %s" % path)
+		return String(_written_tres[path])
+	# Try normalized key match (guards against double-slash / path form differences).
+	var simple := path.simplify_path() if path.begins_with("res://") else path
+	for key in _written_tres.keys():
+		var k := String(key)
+		if k == path or k.simplify_path() == simple:
+			if VERBOSE:
+				print("AtlasPacker: override hit(normalized) for %s" % path)
+			return String(_written_tres[key])
+	var txt := _read_text(_abs_path(path))
+	if VERBOSE:
+		print("AtlasPacker: disk read for %s (len=%d)" % [path, txt.length()])
+	return txt
+
+func _read_text(abs_path: String) -> String:
+	var f := FileAccess.open(abs_path, FileAccess.READ)
+	if f == null:
+		return ""
+	var text := f.get_as_text()
+	f.close()
+	return text
+
+func _remember_tres(path: String, text: String) -> void:
+	_written_tres[path] = text
+	_written_tres[path.simplify_path()] = text
+	_written_tres[_abs_path(path)] = text
+
+func _write_text_file(path: String, text: String) -> bool:
+	var abs_path := _abs_path(path)
+	var existing := _read_text(abs_path)
+	if existing == text:
+		_remember_tres(path, text)
+		return false
+	var file := FileAccess.open(abs_path, FileAccess.WRITE)
+	if file == null:
+		push_error("AtlasPacker: could not write %s (%s)" % [path, error_string(FileAccess.get_open_error())])
+		return false
+	file.store_string(text)
+	file.flush()
+	file.close()
+	_remember_tres(path, text)
+	print("AtlasPacker: wrote %s" % path)
+	return true
+
+func _forge_import(new_image_path: String, parent_image_path: String) -> void:
+	# Forge a .import sidecar so Godot can recognize a newly created image
+	# without a manual reimport/restart. Copies settings from the parent image.
+	var import_path := _abs_path(new_image_path) + ".import"
+	if FileAccess.file_exists(import_path):
+		return
+	var text := _read_text(_abs_path(parent_image_path) + ".import")
+	if text == "":
+		return
+	var old_source := ""
+	var src_m := RegEx.create_from_string('(?m)^source_file="([^"]+)"').search(text)
+	if src_m:
+		old_source = src_m.get_string(1)
+	if old_source == "":
+		return
+	var new_uid := ResourceUID.id_to_text(ResourceUID.create_id())
+	var old_hash := old_source.md5_text()
+	var new_hash := new_image_path.md5_text()
+	var old_dest_name := old_source.get_file() + "-" + old_hash + ".ctex"
+	var new_dest_name := new_image_path.get_file() + "-" + new_hash + ".ctex"
+
+	text = RegEx.create_from_string('(?m)^uid="[^"]+"').sub(text, 'uid="%s"' % new_uid, true)
+	text = text.replace('source_file="%s"' % old_source, 'source_file="%s"' % new_image_path)
+	text = text.replace(old_dest_name, new_dest_name)
+	# Fallback: replace any remaining old hash occurrences.
+	if old_hash != new_hash:
+		text = text.replace(old_hash, new_hash)
+
+	var f := FileAccess.open(import_path, FileAccess.WRITE)
+	if f == null:
+		push_warning("AtlasPacker: could not forge import for %s" % new_image_path)
+		return
+	f.store_string(text)
+	f.flush()
+	f.close()
+	print("AtlasPacker: forged import %s" % import_path)
+
+#endregion
+
+#region 🔧 Editor integration
+
+func _request_editor_rescan() -> void:
+	# Ask the editor to re-import the images we just wrote. This does NOT
+	# rescan the atlases -- _refresh_after_write() does that. Only available
+	# in the editor, and looked up dynamically so the tool still runs as a
+	# plain scene (or in an exported build) without parse errors.
+	if not Engine.is_editor_hint():
+		return
+	var editor := Engine.get_singleton("EditorInterface")
+	if editor == null:
+		return
+	var fs = editor.call("get_resource_filesystem")
+	if fs != null and fs.has_method("scan"):
+		fs.call("scan")
+
+func _refresh_after_write(message: String) -> void:
+	# The single end-of-write path: let the editor re-import the new images,
+	# rebuild the atlas list, then report what happened.
+	_request_editor_rescan()
+	_scan()
+	_status.text = message + "\n" + _status.text
+
+#endregion

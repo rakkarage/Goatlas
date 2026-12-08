@@ -586,14 +586,11 @@ func _pack_selected_web_download() -> void:
 	if buffer.is_empty():
 		_status.text = "Pack (web): failed to encode WebP."
 		return
-	if not OS.has_feature("web") or not Engine.has_singleton("JavaScriptBridge"):
+	if not OS.has_feature("web"):
 		_status.text = "Pack (web): browser download is only available in web builds."
 		return
-	var jsb := Engine.get_singleton("JavaScriptBridge")
-	if jsb == null or not jsb.has_method("download_buffer"):
-		_status.text = "Pack (web): JavaScriptBridge.download_buffer() unavailable."
-		return
-	jsb.call("download_buffer", buffer, "Packed.webp", "image/webp")
+	# JavaScriptBridge.download_buffer is a static method (Godot 4).
+	JavaScriptBridge.download_buffer(buffer, "Packed.webp", "image/webp")
 	_status.text = "Pack (web): downloaded Packed.webp (%dx%d, %d slice(s)). Note: .tres files are not rewritten in web builds." % [sheet_size.x, sheet_size.y, packed_items.size()]
 
 func _pack_selected(out_path: String) -> void:
