@@ -91,11 +91,26 @@ func _on_browse_pressed() -> void:
 	var current := _root_input.text.strip_edges()
 	if current == "":
 		current = DEFAULT_ROOT
+	# On web there is no host OS folder picker/filesystem to browse.
+	# The built-in FileDialog only shows Godot's virtual sandbox (user:// etc.),
+	# not the user's computer. Use the native OS dialog on desktop instead.
+	if OS.has_feature("web"):
+		_status.text = "Web build: browser sandbox cannot browse your computer folders. Enter a packaged res:// path manually, or use the desktop build."
+		return
+	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
+		var start := _abs_path(current) if current != "" else ProjectSettings.globalize_path("res://")
+		DisplayServer.file_dialog_show("Open a Directory", start, "", false, DisplayServer.FILE_DIALOG_MODE_OPEN_DIR, [], _on_native_dir_selected)
+		return
 	if current != "":
 		var abs_current := _abs_path(current)
 		if DirAccess.dir_exists_absolute(abs_current):
 			_dir_dialog.current_dir = abs_current
 	_dir_dialog.popup_centered()
+
+func _on_native_dir_selected(status: bool, selected_paths: PackedStringArray, _selected_filter_index: int) -> void:
+	if not status or selected_paths.is_empty():
+		return
+	_on_dir_selected(selected_paths[0])
 
 func _on_dir_selected(dir: String) -> void:
 	var localized := ProjectSettings.localize_path(dir)
@@ -453,6 +468,9 @@ func _unpack_selected() -> void:
 	if items.is_empty():
 		_status.text = "Unpack: nothing selected."
 		return
+	if OS.has_feature("web"):
+		_status.text = "Unpack: web build cannot write files to your local project. Use the desktop build."
+		return
 
 	var wrote := 0
 	for item in items:
@@ -503,13 +521,25 @@ func _on_pack_pressed() -> void:
 	if items.is_empty():
 		_status.text = "Pack: nothing selected."
 		return
+	if OS.has_feature("web"):
+		# Web sandbox can't write to your local project. Export the packed image as a browser download.
+		_pack_selected_web_download()
+		return
 	if _target_group_index >= 0 and _target_group_index < _groups.size():
 		var target_path: String = String(_groups[_target_group_index]["image_path"])
 		_status.text = "Packing into target group: %s ..." % target_path.get_file()
 		_pack_selected(target_path)
-	else:
-		_pack_dialog.current_path = DEFAULT_PACK_OUTPUT
-		_pack_dialog.popup_centered()
+		return
+	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
+		DisplayServer.file_dialog_show("Pack Selected Atlas", ProjectSettings.globalize_path("res://"), "Packed.webp", false, DisplayServer.FILE_DIALOG_MODE_SAVE_FILE, PackedStringArray(["*.webp ; WebP Image"]), _on_native_pack_file_selected)
+		return
+	_pack_dialog.current_path = DEFAULT_PACK_OUTPUT
+	_pack_dialog.popup_centered()
+
+func _on_native_pack_file_selected(status: bool, selected_paths: PackedStringArray, _selected_filter_index: int) -> void:
+	if not status or selected_paths.is_empty():
+		return
+	_on_pack_file_selected(selected_paths[0])
 
 func _on_pack_file_selected(out_path: String) -> void:
 	if not out_path.begins_with("res://"):
@@ -517,6 +547,54 @@ func _on_pack_file_selected(out_path: String) -> void:
 		if localized.begins_with("res://"):
 			out_path = localized
 	_pack_selected(out_path)
+
+func _pack_selected_web_download() -> void:
+	# Web builds cannot write to the user's local project filesystem.
+	# Build the packed image and trigger a browser download instead.
+	var items := _selected_entries()
+	if items.is_empty():
+		_status.text = "Pack: nothing selected."
+		return
+
+	var packed_items: Array[Dictionary] = []
+	for item in items:
+		var source_image := _load_image(String(item["source_image_path"]))
+		if source_image == null:
+			_status.text = "Pack: missing source image %s" % item["source_image_path"]
+			return
+		var region: Rect2i = item["region"]
+		if not _region_fits(source_image, region):
+			_status.text = "Pack: region %s outside %s for %s" % [region, item["source_image_path"], item["tres_path"]]
+			return
+		packed_items.append({
+			"item": item,
+			"image": source_image.get_region(region),
+			"size": region.size,
+		})
+
+	var placement := _shelf_pack(packed_items, 1024)
+	var sheet_size: Vector2i = placement["size"]
+	var rects_new: Array = placement["rects"]
+	var canvas := Image.create_empty(sheet_size.x, sheet_size.y, false, Image.FORMAT_RGBA8)
+	canvas.fill(Color(0, 0, 0, 0))
+	for i in packed_items.size():
+		var dst: Rect2i = rects_new[i]
+		var img: Image = packed_items[i]["image"]
+		canvas.blit_rect(img, Rect2i(Vector2i.ZERO, img.get_size()), dst.position)
+
+	var buffer := canvas.save_webp_to_buffer(false, 1.0)
+	if buffer.is_empty():
+		_status.text = "Pack (web): failed to encode WebP."
+		return
+	if not OS.has_feature("web") or not Engine.has_singleton("JavaScriptBridge"):
+		_status.text = "Pack (web): browser download is only available in web builds."
+		return
+	var jsb := Engine.get_singleton("JavaScriptBridge")
+	if jsb == null or not jsb.has_method("download_buffer"):
+		_status.text = "Pack (web): JavaScriptBridge.download_buffer() unavailable."
+		return
+	jsb.call("download_buffer", buffer, "Packed.webp", "image/webp")
+	_status.text = "Pack (web): downloaded Packed.webp (%dx%d, %d slice(s)). Note: .tres files are not rewritten in web builds." % [sheet_size.x, sheet_size.y, packed_items.size()]
 
 func _pack_selected(out_path: String) -> void:
 	var items := _selected_entries()
