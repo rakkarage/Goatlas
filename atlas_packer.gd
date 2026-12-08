@@ -479,7 +479,12 @@ func _handle_click(view_pos: Vector2, additive: bool) -> void:
 			_target_group_index = found
 			_status.text = "Pack target set to: %s (click slices to select, Pack appends into target). Clear with Clear button." % String(_groups[found]["image_path"]).get_file()
 		else:
-			_status.text = "Clicked empty space. Click a slice to select, or click inside a group image to set Pack target."
+			if not additive:
+				_selected.clear()
+				_target_group_index = -1
+				_status.text = "Selection and Pack target cleared. Click a slice to select, or click inside a group image to set Pack target."
+			else:
+				_status.text = "Clicked empty space. Click a slice to select, or click inside a group image to set Pack target."
 	_canvas.queue_redraw()
 
 func _entry_at(view_pos: Vector2) -> int:
