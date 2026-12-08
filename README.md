@@ -17,4 +17,4 @@ Small Godot 4 tool for inspecting and repacking `AtlasTexture` slices.
 - **Pack**: pack selected slices into one atlas sheet (new file, or append into the selected target group) and rewrite the selected `.tres` regions.
 - **Clear**: clear selection/target.
 
-Overlay: blue = leaf slice, yellow = mid-level atlas (has child slices).
+Overlay (entries): leaf = thin blue outline, mid-level atlas (has child slices) = normal orange outline. Root/group sheets = thick outline (yellow when set as Pack target). Selected = green, hover = white outline.

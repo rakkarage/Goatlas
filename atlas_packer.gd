@@ -30,14 +30,14 @@ const VERBOSE := false # true -> spam per-file resolution debug output
 # colours
 const CHECKER_A := Color(0.55, 0.55, 0.55, 1.0)
 const CHECKER_B := Color(0.47, 0.47, 0.47, 1.0)
-const COLOR_GROUP_BORDER := Color(0.45, 0.45, 0.5, 1.0)
+const COLOR_GROUP_BORDER := Color(0.6, 0.6, 0.65, 0.95)
 const COLOR_GROUP_LABEL := Color(0.9, 0.9, 0.85, 0.9)
-const COLOR_SLICE_FILL := Color(0.2, 0.8, 1.0, 0.08)
-const COLOR_SLICE_LINE := Color(0.2, 0.8, 1.0, 0.55)
-const COLOR_MID_FILL := Color(1.0, 0.75, 0.2, 0.08)
-const COLOR_MID_LINE := Color(1.0, 0.75, 0.2, 0.7)
-const COLOR_SELECTED_FILL := Color(0.3, 1.0, 0.4, 0.18)
-const COLOR_SELECTED_LINE := Color(0.3, 1.0, 0.4, 0.95)
+const COLOR_SLICE_FILL := Color(0.2, 0.7, 1.0, 0.12)
+const COLOR_SLICE_LINE := Color(0.2, 0.7, 1.0, 0.9)
+const COLOR_MID_FILL := Color(1.0, 0.65, 0.1, 0.12)
+const COLOR_MID_LINE := Color(1.0, 0.65, 0.1, 0.95)
+const COLOR_SELECTED_FILL := Color(0.2, 0.95, 0.35, 0.22)
+const COLOR_SELECTED_LINE := Color(0.2, 0.95, 0.35, 1.0)
 const COLOR_HOVER_LINE := Color(1.0, 1.0, 1.0, 0.95)
 const COLOR_SLICE_LABEL := Color(1, 1, 1, 0.85)
 
@@ -326,10 +326,10 @@ func _draw_canvas() -> void:
 		if tex != null:
 			_canvas.draw_texture_rect(tex, rect, false)
 		var border_col := COLOR_GROUP_BORDER
-		var border_w := 1.0
+		var border_w := 3.0
 		if gi == _target_group_index:
 			border_col = Color(1.0, 0.9, 0.2, 0.95)
-			border_w = 3.0
+			border_w = 4.0
 		_canvas.draw_rect(rect, border_col, false, border_w)
 
 		var label := "%s  (%d x %d)" % [String(group["image_path"]).get_file(), group_size.x, group_size.y]
@@ -345,16 +345,20 @@ func _draw_canvas() -> void:
 			var is_mid: bool = item["is_mid"]
 			var fill := COLOR_SLICE_FILL
 			var line := COLOR_SLICE_LINE
+			var line_w := 1.0
 			if is_mid:
 				fill = COLOR_MID_FILL
 				line = COLOR_MID_LINE
+				line_w = 2.0
 			if is_sel:
 				fill = COLOR_SELECTED_FILL
 				line = COLOR_SELECTED_LINE
+				line_w = 2.5
 			if is_hover:
 				line = COLOR_HOVER_LINE
+				line_w = 2.5
 			_canvas.draw_rect(item_rect, fill, true)
-			_canvas.draw_rect(item_rect, line, false, 2.0 if (is_sel or is_hover) else 1.0)
+			_canvas.draw_rect(item_rect, line, false, line_w)
 
 			# Only layout/draw labels for on-screen, readable slices (perf: avoids O(n^2) over the whole atlas).
 			if _zoom >= 0.35 and on_screen and item_rect.size.x >= 12.0 and item_rect.size.y >= 8.0:
@@ -381,6 +385,7 @@ func _draw_canvas() -> void:
 
 				# Collision-based stacking: bump down until free of other labels.
 				# Only check recent rects (locality) to cap cost in GDScript.
+				var start_y := label_pos.y
 				var guard := 0
 				while guard < 32:
 					var hit := false
@@ -395,6 +400,12 @@ func _draw_canvas() -> void:
 					if not hit:
 						break
 					guard += 1
+					# Don't push labels outside small slices; fall back to the original line.
+					var small_box := item_rect.size.y < 48.0 or item_rect.size.x < 48.0
+					if small_box and label_pos.y > item_rect.end.y - 2.0:
+						label_pos.y = start_y
+						label_rect = Rect2(Vector2(label_pos.x, label_pos.y - float(label_font_size)), Vector2(label_size.x, lh))
+						break
 
 				drawn_label_rects.append(label_rect)
 				_canvas.draw_string(font, label_pos, item_name, HORIZONTAL_ALIGNMENT_LEFT, maxf(item_rect.size.x - 4.0, 0.0), label_font_size, label_col)
