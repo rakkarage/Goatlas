@@ -71,7 +71,7 @@ text = "Unpack"
 [node name="Pack" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
-text = "Pack"
+text = "Pack..."
 
 [node name="Clear" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true

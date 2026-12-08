@@ -195,13 +195,32 @@ func _scan() -> void:
 	# folder path, so comparing the raw strings would miss every mid-level
 	# atlas when scanning a folder outside the running project.
 	var child_count: Dictionary = {}
+	var by_abs_path: Dictionary = {}
 	for item in raw:
+		by_abs_path[_abs_path(String(item["tres_path"]))] = item
 		var parent_path: String = item["parent_path"]
 		child_count[_abs_path(parent_path)] = int(child_count.get(_abs_path(parent_path), 0)) + 1
 	for item in raw:
 		var path: String = item["tres_path"]
 		item["children"] = int(child_count.get(_abs_path(path), 0))
 		item["is_mid"] = int(item["children"]) > 0
+	# Label stagger slot: how many nested slices share this slice's top-left
+	# corner. Counting ancestors locally (instead of taking the global longest
+	# chain depth) keeps each stack dense: a root atlas that has a deep branch
+	# elsewhere must not be pushed down at a corner where only one parent sits
+	# above it, otherwise an empty label line appears.
+	for item in raw:
+		item["label_depth"] = 0
+	for item in raw:
+		var corner: Vector2i = (item["region"] as Rect2i).position
+		var cur := _abs_path(String(item.get("parent_path", "")))
+		var guard := 0
+		while by_abs_path.has(cur) and guard < 32:
+			guard += 1
+			var parent_item: Dictionary = by_abs_path[cur]
+			cur = _abs_path(String(parent_item.get("parent_path", "")))
+			if (parent_item["region"] as Rect2i).position == corner:
+				parent_item["label_depth"] = int(parent_item.get("label_depth", 0)) + 1
 
 	for item in raw:
 		var source_path: String = item["source_image_path"]
@@ -375,8 +394,9 @@ func _draw_canvas() -> void:
 					var t := clampf(float(int(item["children"])) / 8.0, 0.0, 1.0)
 					label_col = Color(1.0, 0.92, 0.55, 0.92).lerp(Color(1.0, 0.62, 0.25, 0.96), t)
 
-				# Stable stagger: mid/parent lower than leaf. Avoids neighbor-collision zigzag.
-				var label_y := 24.0 if is_mid else 12.0
+				# Stable stagger by nesting depth so nested parents don't share a line.
+				var depth := int(item.get("label_depth", 1 if is_mid else 0))
+				var label_y := 14.0 + float(depth) * 16.0
 				var label_pos := item_rect.position + Vector2(2, label_y)
 				_canvas.draw_string(font, label_pos, item_name, HORIZONTAL_ALIGNMENT_LEFT, maxf(item_rect.size.x - 4.0, 0.0), label_font_size, label_col)
 
