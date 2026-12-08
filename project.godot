@@ -14,3 +14,7 @@ config/name="GoAtlas"
 run/main_scene="res://atlas_packer.tscn"
 config/features=PackedStringArray("4.7", "Forward Plus")
 config/icon="res://icon.svg"
+
+[display]
+
+window/size/mode=2
