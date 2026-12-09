@@ -12,11 +12,18 @@ extends Control
 const DEFAULT_ROOT := ""
 const DEFAULT_PACK_OUTPUT := "res://Packed.webp"
 const PACK_FILE_NAME := "Packed.webp"
+# Sidecar that remembers which files in a folder this tool produced, so a
+# sheet is never packed into the next sheet.
+const PACK_REGISTRY_NAME := ".atlas_packer.json"
 
 # layout
 const PAD := 24.0
 const GROUP_GAP := 48.0
 const CHECKER_SIZE := 8
+
+# packing
+const PACK_MAX_WIDTH := 1024
+const PACK_GUTTER := 2 # transparent gap between sprites (stops texture bleeding)
 
 # debug
 const VERBOSE := false # true -> spam per-file resolution debug output
@@ -70,6 +77,9 @@ var _pack_folder_files: Array[String] = []
 # written this session: the editor cache is stale for these
 var _written_tres: Dictionary = {} # tres_path -> written text
 var _written_images: Dictionary = {} # image path -> true (import may lag/stale)
+# Sheets this tool produced. A sheet that we generated must never be packed
+# into a new sheet, or the sprites end up nested row after row.
+var _generated_sheets: Dictionary = {} # absolute path -> true
 
 # Where res:// points for the folder we are scanning.
 # "" means "the project this tool is running in" (editor / in-project use).
@@ -95,6 +105,16 @@ func _ready() -> void:
 	_pack_folder_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
 	_pack_dialog.file_selected.connect(_on_pack_file_selected)
 	_pack_dialog.canceled.connect(_on_pack_dialog_canceled)
+	# The scene file ships the right modes, but set them here too: the tool is
+	# often dropped into an existing project with an older copy of the scene.
+	_pack_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
+	_dir_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
+	_pack_folder_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
+	# ACCESS_USERDATA would only let the dialogs see user:// - the whole point
+	# of this tool is to reach into the project and into arbitrary folders.
+	_pack_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_dir_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_pack_folder_dialog.access = FileDialog.ACCESS_FILESYSTEM
 	_canvas.draw.connect(_draw_canvas)
 	_canvas.gui_input.connect(_on_canvas_gui_input)
 	_canvas.resized.connect(_canvas.queue_redraw)
@@ -122,13 +142,13 @@ func _apply_cli_root() -> void:
 				var val := String(args[i + 1])
 				if _is_root_dir_arg(val):
 					_root_input.text = val
-				return
+					return
 			continue
 		if a.begins_with("--root="):
 			var val := a.substr(a.find("=") + 1)
 			if _is_root_dir_arg(val):
 				_root_input.text = val
-			return
+				return
 		if not a.begins_with("-"):
 			# Ignore scene/resource files Godot passes as startup args (e.g. res://atlas_packer.tscn).
 			if _is_root_dir_arg(a):
@@ -258,17 +278,23 @@ func _scan() -> void:
 			if (parent_item["region"] as Rect2i).position == corner:
 				parent_item["label_depth"] = int(parent_item.get("label_depth", 0)) + 1
 
+	# Group by the *physical* image, not by the path spelling used in the
+	# .tres. The same sheet referenced as "res://x/Packed.webp" and as an
+	# absolute path used to end up as two groups, so the canvas drew the very
+	# same complete sheet once per spelling.
 	for item in raw:
 		var source_path: String = item["source_image_path"]
-		if not by_source.has(source_path):
-			by_source[source_path] = []
-		(by_source[source_path] as Array).append(item)
+		var group_key := _group_key(source_path)
+		if not by_source.has(group_key):
+			by_source[group_key] = {"path": source_path, "items": []}
+		(by_source[group_key]["items"] as Array).append(item)
 
 	var x := 0.0
 	var keys := by_source.keys()
 	keys.sort()
 	for key in keys:
-		var items: Array = by_source[key]
+		var bucket: Dictionary = by_source[key]
+		var items: Array = bucket["items"]
 		items.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
 			var ra: Rect2i = a["region"]
 			var rb: Rect2i = b["region"]
@@ -278,7 +304,7 @@ func _scan() -> void:
 				return ra.position.x < rb.position.x
 			return String(a["name"]) < String(b["name"])
 		)
-		var source_key := String(key)
+		var source_key := String(bucket["path"])
 		var loaded_group := _load_group_texture(source_key)
 		var tex: Texture2D = loaded_group["texture"]
 		var tex_size: Vector2i = loaded_group["size"]
@@ -290,6 +316,7 @@ func _scan() -> void:
 				tex_size.y = maxi(tex_size.y, r.position.y + r.size.y)
 		var group := {
 			"image_path": source_key,
+			"abs_path": String(key),
 			"texture": tex,
 			"size": tex_size,
 			"pos": Vector2(x, 0),
@@ -307,6 +334,12 @@ func _scan() -> void:
 		base_note = " | res:// maps to %s" % _res_base
 	_status.text = "Scanned %d AtlasTexture(s) across %d source image(s). Root: %s%s | written overrides: %d" % [_entries.size(), _groups.size(), root, base_note, _written_tres.size()]
 	_fit_view()
+
+func _group_key(path: String) -> String:
+	# One physical image -> one group, whatever path spelling the .tres uses.
+	if path == "" or path.begins_with("<embedded"):
+		return path
+	return _abs_with_base(path, _res_base).simplify_path()
 
 func _load_group_texture(source_key: String) -> Dictionary:
 	# Returns {texture, size} for one source image.
@@ -710,82 +743,48 @@ func _on_pack_folder_files_selected(paths: PackedStringArray) -> void:
 	_pack_dialog.current_path = default_path
 	_pack_dialog.popup_centered()
 
-func _list_image_files(dir_path: String) -> Array[String]:
-	var out: Array[String] = []
-	var abs_dir := _abs_path(dir_path)
-	var dir := DirAccess.open(abs_dir)
-	if dir == null:
-		return out
-	var allowed := {"png": true, "webp": true, "jpg": true, "jpeg": true, "bmp": true}
-	dir.list_dir_begin()
-	var name := dir.get_next()
-	while name != "":
-		if not dir.current_is_dir() and not name.begins_with("."):
-			var ext := name.get_extension().to_lower()
-			if allowed.has(ext):
-				out.append(abs_dir.path_join(name))
-		name = dir.get_next()
-	dir.list_dir_end()
-	out.sort()
-	return out
+func _pack_images(image_paths: Array[String], out_path: String) -> void:
+	# Pack loose images into one sheet and give every image its own
+	# AtlasTexture .tres pointing into that sheet.
+	var abs_out := _abs_path(out_path).simplify_path()
 
-func _path_to_res(path: String) -> String:
-	if path.begins_with("res://"):
-		return path
-	var localized := ProjectSettings.localize_path(path)
-	if localized.begins_with("res://"):
-		return localized
-	if _res_base != "":
-		var abs_base := _abs_path("res://").simplify_path()
-		var abs_path := _abs_path(path).simplify_path()
-		if abs_path == abs_base:
-			return "res://"
-		var prefix := abs_base + "/"
-		if abs_path.begins_with(prefix):
-			return "res://" + abs_path.substr(prefix.length())
-	return path
-
-func _pack_folder_of_images(source_dir: String, out_path: String) -> void:
-	# Back-compat: pack all images from a directory.
-	var abs_source := _abs_path(source_dir)
-	var files: Array[String] = []
-	for p in _list_image_files(abs_source):
-		files.append(p)
-	_pack_images(files, out_path, abs_source)
-
-func _pack_images(image_paths: Array[String], out_path: String, source_root: String = "") -> void:
-	var abs_out := _abs_path(out_path)
+	# --- 1. work out what actually goes into the sheet --------------------
 	var filtered: Array[String] = []
+	var seen: Dictionary = {}
+	var skipped_sheets := 0
 	var allowed := {"png": true, "webp": true, "jpg": true, "jpeg": true, "bmp": true}
 	for p in image_paths:
-		var abs_p := _abs_path(p)
+		var abs_p := _abs_path(p).simplify_path()
 		if abs_p == abs_out:
-			continue
+			continue # the sheet we are about to write
+		if seen.has(abs_p):
+			continue # the same file listed twice
+		seen[abs_p] = true
 		if not FileAccess.file_exists(abs_p):
 			continue
-		var ext := abs_p.get_extension().to_lower()
-		if not allowed.has(ext):
+		if not allowed.has(abs_p.get_extension().to_lower()):
+			continue
+		if _is_generated_sheet(abs_p):
+			# A sheet this tool produced earlier. Packing it again would copy
+			# every sprite it already holds into the new sheet, one more row
+			# per run, so it is never used as input.
+			skipped_sheets += 1
 			continue
 		filtered.append(abs_p)
 	if filtered.is_empty():
 		_status.text = "Pack Images: no images selected/found."
 		return
-	# Sort for deterministic packing.
 	filtered.sort()
 
-	var base_dir := source_root
-	if base_dir == "":
-		base_dir = filtered[0].get_base_dir()
-	base_dir = _abs_path(base_dir)
-	# Make res:// mapping sensible for this folder so generated .tres paths are portable.
-	_res_base = _resolve_res_base(base_dir)
-	# Show the folder in the root field so the follow-up scan lands there.
-	var localized_root := ProjectSettings.localize_path(base_dir)
-	if localized_root.begins_with("res://") and _res_base == "":
-		_root_input.text = localized_root
-	else:
-		_root_input.text = base_dir
+	# --- 2. res:// mapping for this folder (local, never global) -----------
+	# The tool may be scanning a different project or a loose folder, so the
+	# mapping used for the files we write is derived here instead of being
+	# pushed into the global _res_base, which would silently change what
+	# res:// means for the rest of the session.
+	var base_dir := filtered[0].get_base_dir().simplify_path()
+	var pack_base := _resolve_res_base(base_dir)
 
+	# --- 3. load the pixels ----------------------------------------------
 	var packed_items: Array[Dictionary] = []
 	for img_path in filtered:
 		var image := _load_raw_image(img_path)
@@ -799,15 +798,15 @@ func _pack_images(image_paths: Array[String], out_path: String, source_root: Str
 			"size": image.get_size(),
 		})
 
-	var placement := _shelf_pack(packed_items, 1024)
+	# --- 4. build and save the sheet --------------------------------------
+	var placement := _shelf_pack(packed_items, PACK_MAX_WIDTH)
 	var sheet_size: Vector2i = placement["size"]
 	var rects: Array = placement["rects"]
 	var canvas := Image.create_empty(sheet_size.x, sheet_size.y, false, Image.FORMAT_RGBA8)
 	canvas.fill(Color(0, 0, 0, 0))
 	for i in packed_items.size():
-		var dst: Rect2i = rects[i]
 		var img: Image = packed_items[i]["image"]
-		canvas.blit_rect(img, Rect2i(Vector2i.ZERO, img.get_size()), dst.position)
+		canvas.blit_rect(img, Rect2i(Vector2i.ZERO, img.get_size()), (rects[i] as Rect2i).position)
 
 	var out_dir := abs_out.get_base_dir()
 	if not DirAccess.dir_exists_absolute(out_dir):
@@ -816,45 +815,63 @@ func _pack_images(image_paths: Array[String], out_path: String, source_root: Str
 	if save_err != OK:
 		_status.text = "Pack Images: could not save %s (%s)" % [out_path, error_string(save_err)]
 		return
-	var atlas_res_path := _path_to_res(out_path)
 	_mark_written_image(out_path)
-	_mark_written_image(atlas_res_path)
-	# Forge import using the first source image as a settings donor when available.
-	var donor := String(packed_items[0]["source_path"])
-	_forge_import(atlas_res_path, donor)
-	var tex_uid := _uid_or_empty(out_path)
-	if tex_uid == "":
-		tex_uid = _uid_or_empty(atlas_res_path)
+	_register_generated_sheet(abs_out, base_dir)
 
+	var atlas_res_path := _res_path_for(abs_out, pack_base)
+	# Only forge an import file when the sheet really lives in the running
+	# project: a res:// path is meaningless in a project we are not part of.
+	if ProjectSettings.localize_path(abs_out).begins_with("res://"):
+		_forge_import(atlas_res_path, String(packed_items[0]["source_path"]))
+	var tex_uid := _uid_or_empty(atlas_res_path)
+	if tex_uid == "":
+		tex_uid = _uid_or_empty(abs_out)
+
+	# --- 5. one AtlasTexture .tres per packed image -----------------------
 	var wrote := 0
 	var skipped := 0
 	for i in packed_items.size():
 		var item: Dictionary = packed_items[i]
-		var dst2: Rect2i = rects[i]
-		var tres_path := String(item["source_path"]).get_base_dir().path_join("%s.tres" % String(item["name"]))
-		var tres_res_path := _path_to_res(tres_path)
-		# Don't clobber an existing .tres that isn't an AtlasTexture we generated.
-		if FileAccess.file_exists(tres_path):
-			var existing_text := _read_text(tres_path)
-			if existing_text != "" and not existing_text.begins_with('[gd_resource type="AtlasTexture"'):
-				skipped += 1
-				print("Pack Images: skipped non-AtlasTexture %s" % tres_path)
-				continue
+		var dst: Rect2i = rects[i]
+		var source_abs := String(item["source_path"]).simplify_path()
+		var tres_path := source_abs.get_base_dir().path_join("%s.tres" % String(item["name"]))
+		if not _may_overwrite_tres(tres_path, source_abs, abs_out, pack_base):
+			skipped += 1
+			continue
+		var tres_res_path := _res_path_for(tres_path, pack_base)
 		var tres_uid := _uid_for_path(tres_res_path)
 		if tres_uid == "":
 			tres_uid = _uid_from_tres_text(tres_path)
-		var tres_text := _make_atlas_tres(tres_uid, tex_uid, atlas_res_path, dst2)
-		if _write_text_file(tres_res_path, tres_text):
-			wrote += 1
-		else:
-			# Still counts as processed (already up to date).
+		var tres_text := _make_atlas_tres(tres_uid, tex_uid, atlas_res_path, dst)
+		if _write_text_file(tres_path, tres_text):
 			wrote += 1
 
 	var msg := "Pack Images: packed %d image(s) -> %s (%dx%d), wrote %d .tres file(s)." % [packed_items.size(), out_path, sheet_size.x, sheet_size.y, wrote]
+	if skipped_sheets > 0:
+		msg += " Skipped %d sheet(s) this tool had packed before (packing them again would copy the sprites into the new sheet)." % skipped_sheets
 	if skipped > 0:
-		msg += " Skipped %d existing non-AtlasTexture .tres file(s)." % skipped
+		msg += " Left %d existing .tres file(s) alone: they point into another atlas." % skipped
+	msg += "\nThe original images were kept. Delete them yourself if you want the sheet to be the only copy."
 	call_deferred("_refresh_after_write", msg)
 	print(msg)
+
+func _may_overwrite_tres(tres_path: String, source_abs: String, sheet_abs: String, pack_base: String) -> bool:
+	# A .tres that belongs to a different texture must not be overwritten.
+	# Our own .tres (pointing at this image, at the sheet we are writing, or
+	# at an earlier sheet this tool produced) is fair game: that is how a
+	# re-pack keeps the slice resources pointing at the current sheet.
+	var existing := _read_text(tres_path)
+	if existing == "":
+		return true
+	if not existing.begins_with('[gd_resource type="AtlasTexture"'):
+		return false
+	var ref := _parse_ext_resource_ref(existing, "atlas")
+	if ref == "":
+		return true
+	var ref_abs := _abs_with_base(ref, pack_base).simplify_path()
+	if ref_abs == source_abs or ref_abs == sheet_abs:
+		return true
+	return _is_generated_sheet(ref_abs)
 
 func _default_pack_path() -> String:
 	# Save next to the folder being scanned, not next to the executable: in a
@@ -879,9 +896,9 @@ func _pack_selected(out_path: String) -> void:
 	if items.is_empty():
 		_status.text = "Pack: nothing selected."
 		return
-	if out_path.strip_edges() == "":
-		out_path = DEFAULT_PACK_OUTPUT
 	out_path = out_path.strip_edges()
+	if out_path == "":
+		out_path = DEFAULT_PACK_OUTPUT
 
 	# Load pixels for each selected entry.
 	var packed_items: Array[Dictionary] = []
@@ -900,104 +917,89 @@ func _pack_selected(out_path: String) -> void:
 			"size": region.size,
 		})
 
-	# Check if packing into an existing group sheet (attach-back anchor)
-	var target_group: Dictionary = {}
-	for g in _groups:
-		if String(g.get("image_path", "")) == out_path or _abs_path(String(g.get("image_path", ""))) == _abs_path(out_path):
-			target_group = g
-			break
-
-	var canvas: Image
-	var append_y := 0
-	var max_w := 1024
+	# Packing into an existing group sheet (attach-back anchor)?
+	var abs_out := _abs_path(out_path).simplify_path()
+	var target_group := _group_for_path(abs_out)
+	var canvas: Image = null
+	var base_y := 0
+	var max_w := PACK_MAX_WIDTH
 	if not target_group.is_empty():
-		# Append into existing sheet
 		var existing := _load_image(String(target_group.get("image_path", out_path)))
 		if existing != null:
 			canvas = existing.duplicate()
-			append_y = canvas.get_height()
-			max_w = maxi(canvas.get_width(), 1024)
+			# Keep a gutter between the old content and the new block, so the
+			# two cannot bleed into each other.
+			base_y = canvas.get_height() + PACK_GUTTER
+			max_w = maxi(canvas.get_width(), PACK_MAX_WIDTH)
 		else:
-			var sz: Vector2i = target_group.get("size", Vector2i(1024, 1024))
-			canvas = Image.create_empty(maxi(sz.x, 1024), maxi(sz.y, 1), false, Image.FORMAT_RGBA8)
+			var sz: Vector2i = target_group.get("size", Vector2i(PACK_MAX_WIDTH, PACK_MAX_WIDTH))
+			canvas = Image.create_empty(maxi(sz.x, PACK_MAX_WIDTH), maxi(sz.y, 1), false, Image.FORMAT_RGBA8)
 			canvas.fill(Color(0, 0, 0, 0))
-			append_y = 0
-			max_w = maxi(sz.x, 1024)
-	else:
-		canvas = null
+			max_w = maxi(sz.x, PACK_MAX_WIDTH)
 
+	var placement := _shelf_pack(packed_items, max_w)
+	var rects: Array = placement["rects"]
+	var sheet_size: Vector2i = placement["size"]
 	if canvas == null:
-		# New sheet
-		var placement := _shelf_pack(packed_items, 1024)
-		var sheet_size: Vector2i = placement["size"]
-		var rects_new: Array = placement["rects"]
 		canvas = Image.create_empty(sheet_size.x, sheet_size.y, false, Image.FORMAT_RGBA8)
 		canvas.fill(Color(0, 0, 0, 0))
-		for i in packed_items.size():
-			var dst: Rect2i = rects_new[i]
-			var img: Image = packed_items[i]["image"]
-			canvas.blit_rect(img, Rect2i(Vector2i.ZERO, img.get_size()), dst.position)
-		# save new
-		var abs_out_new := _abs_path(out_path)
-		var out_dir_new := abs_out_new.get_base_dir()
-		if not DirAccess.dir_exists_absolute(out_dir_new):
-			DirAccess.make_dir_recursive_absolute(out_dir_new)
-		var save_err_new := canvas.save_webp(abs_out_new, false, 1.0)
-		if save_err_new != OK:
-			_status.text = "Pack: could not save %s (%s)" % [out_path, error_string(save_err_new)]
-			return
-		_mark_written_image(out_path)
-		_forge_import(out_path, String(packed_items[0]["item"]["source_image_path"]))
-		var tex_uid_new := _uid_or_empty(out_path)
-		var wrote_new := 0
-		for i in packed_items.size():
-			var item2: Dictionary = packed_items[i]["item"]
-			var dst2: Rect2i = rects_new[i]
-			var tres_uid2 := _uid_for_path(String(item2["tres_path"]))
-			var tres_text2 := _make_atlas_tres(tres_uid2, tex_uid_new, out_path, dst2)
-			if _write_text_file(String(item2["tres_path"]), tres_text2):
-				wrote_new += 1
-		call_deferred("_refresh_after_write", "Pack: wrote %s (%dx%d), rewrote %d/%d .tres file(s)." % [out_path, sheet_size.x, sheet_size.y, wrote_new, packed_items.size()])
-		print("Pack complete: %s" % out_path)
-		return
+	else:
+		var needed_h := base_y + sheet_size.y
+		if needed_h > canvas.get_height():
+			var grown := Image.create_empty(canvas.get_width(), needed_h, false, Image.FORMAT_RGBA8)
+			grown.fill(Color(0, 0, 0, 0))
+			grown.blit_rect(canvas, Rect2i(Vector2i.ZERO, canvas.get_size()), Vector2i.ZERO)
+			canvas = grown
 
-	# Append into existing canvas
-	var placement2 := _shelf_pack(packed_items, max_w)
-	var rects2: Array = placement2["rects"]
-	# Offset rects by append_y
-	var new_h := maxi(canvas.get_height(), append_y + int(placement2["size"].y))
-	if new_h > canvas.get_height():
-		var grown := Image.create_empty(canvas.get_width(), new_h, false, Image.FORMAT_RGBA8)
-		grown.fill(Color(0, 0, 0, 0))
-		grown.blit_rect(canvas, Rect2i(Vector2i(0, 0), canvas.get_size()), Vector2i(0, 0))
-		canvas = grown
 	for i in packed_items.size():
-		var dst3: Rect2i = rects2[i]
-		dst3.position.y += append_y
-		var img3: Image = packed_items[i]["image"]
-		canvas.blit_rect(img3, Rect2i(Vector2i.ZERO, img3.get_size()), dst3.position)
-	var abs_out2 := _abs_path(out_path)
-	var save_err2 := canvas.save_webp(abs_out2, false, 1.0)
-	if save_err2 != OK:
-		_status.text = "Pack: could not save %s (%s)" % [out_path, error_string(save_err2)]
+		var dst: Rect2i = rects[i]
+		dst.position.y += base_y
+		var img: Image = packed_items[i]["image"]
+		canvas.blit_rect(img, Rect2i(Vector2i.ZERO, img.get_size()), dst.position)
+
+	var out_dir := abs_out.get_base_dir()
+	if not DirAccess.dir_exists_absolute(out_dir):
+		DirAccess.make_dir_recursive_absolute(out_dir)
+	var save_err := canvas.save_webp(abs_out, false, 1.0)
+	if save_err != OK:
+		_status.text = "Pack: could not save %s (%s)" % [out_path, error_string(save_err)]
 		return
 	_mark_written_image(out_path)
-	var tex_uid2 := _uid_or_empty(out_path)
-	if tex_uid2 == "":
-		tex_uid2 = _uid_for_path(out_path)
-	var wrote2 := 0
+	_register_generated_sheet(abs_out, out_dir)
+	var atlas_res_path := _res_path_for(abs_out, _res_base)
+	if ProjectSettings.localize_path(abs_out).begins_with("res://"):
+		_forge_import(atlas_res_path, String(packed_items[0]["item"]["source_image_path"]))
+	var tex_uid := _uid_or_empty(atlas_res_path)
+	if tex_uid == "":
+		tex_uid = _uid_or_empty(abs_out)
+
+	var wrote := 0
 	for i in packed_items.size():
-		var item3: Dictionary = packed_items[i]["item"]
-		var dst4: Rect2i = rects2[i]
-		dst4.position.y += append_y
-		var tres_uid3 := _uid_for_path(String(item3["tres_path"]))
-		var tres_text3 := _make_atlas_tres(tres_uid3, tex_uid2, out_path, dst4)
-		if _write_text_file(String(item3["tres_path"]), tres_text3):
-			wrote2 += 1
-	call_deferred("_refresh_after_write", "Pack: appended to %s, rewrote %d/%d .tres file(s)." % [out_path, wrote2, packed_items.size()])
-	print("Pack appended: %s" % out_path)
+		var item: Dictionary = packed_items[i]["item"]
+		var dst: Rect2i = rects[i]
+		dst.position.y += base_y
+		var tres_path := String(item["tres_path"])
+		var tres_uid := _uid_for_path(tres_path)
+		if tres_uid == "":
+			tres_uid = _uid_from_tres_text(tres_path)
+		var tres_text := _make_atlas_tres(tres_uid, tex_uid, atlas_res_path, dst)
+		if _write_text_file(tres_path, tres_text):
+			wrote += 1
+
+	var msg := "Pack: wrote %s (%dx%d), rewrote %d/%d .tres file(s)." % [out_path, canvas.get_width(), canvas.get_height(), wrote, packed_items.size()]
+	call_deferred("_refresh_after_write", msg)
+	print(msg)
+
+func _group_for_path(abs_path: String) -> Dictionary:
+	for g in _groups:
+		if String(g.get("abs_path", "")) == abs_path:
+			return g
+	return {}
 
 func _shelf_pack(items: Array[Dictionary], max_width: int) -> Dictionary:
+	# Shelf packing: fill a row, wrap to the next one when it does not fit.
+	# PACK_GUTTER keeps a transparent gap between neighbours so that linear
+	# filtering cannot bleed one sprite into the next.
 	var x := 0
 	var y := 0
 	var shelf_h := 0
@@ -1008,9 +1010,11 @@ func _shelf_pack(items: Array[Dictionary], max_width: int) -> Dictionary:
 		var w: int = maxi(item_size.x, 1)
 		var h: int = maxi(item_size.y, 1)
 		if x > 0 and x + w > max_width:
-			y += shelf_h
+			y += shelf_h + PACK_GUTTER
 			x = 0
 			shelf_h = 0
+		elif x > 0:
+			x += PACK_GUTTER
 		rects.append(Rect2i(x, y, w, h))
 		x += w
 		shelf_h = maxi(shelf_h, h)
@@ -1157,7 +1161,7 @@ func _walk_tres(path: String, out: Array[String]) -> void:
 	if FileAccess.file_exists(_abs_path(path)) and path.ends_with(".tres"):
 		out.append(path)
 		return
-	var dir := DirAccess.open(path)
+	var dir := DirAccess.open(_abs_path(path))
 	if dir == null:
 		return
 	dir.list_dir_begin()
@@ -1200,11 +1204,31 @@ func _resolve_res_base(root: String) -> String:
 	return abs_root
 
 func _abs_path(path: String) -> String:
+	return _abs_with_base(path, _res_base)
+
+func _abs_with_base(path: String, base: String) -> String:
+	# Resolve a path against a given res:// base instead of the global one.
 	if path.begins_with("res://"):
-		if _res_base != "":
-			return _res_base.path_join(path.substr(6))
+		if base != "":
+			return base.path_join(path.substr(6))
 		return ProjectSettings.globalize_path(path)
 	return path
+
+func _res_path_for(abs_path: String, base: String) -> String:
+	# The res:// spelling of an absolute path, valid for the given base.
+	if base == "":
+		var localized := ProjectSettings.localize_path(abs_path)
+		return localized if localized.begins_with("res://") else abs_path
+	var abs_base := base.simplify_path()
+	var simplified := abs_path.simplify_path()
+	if simplified == abs_base:
+		return "res://"
+	var prefix := abs_base + "/"
+	if simplified.begins_with(prefix):
+		return "res://" + simplified.substr(prefix.length())
+	# Outside the base folder: only usable if it lives in the running project.
+	var localized2 := ProjectSettings.localize_path(abs_path)
+	return localized2 if localized2.begins_with("res://") else abs_path
 
 func _load_image(path: String) -> Image:
 	if path == "" or path.begins_with("<embedded"):
@@ -1389,6 +1413,62 @@ func _forge_import(new_image_path: String, parent_image_path: String) -> void:
 	f.flush()
 	f.close()
 	print("AtlasPacker: forged import %s" % import_path)
+
+#region 🧾 Generated-sheet registry
+
+# A sheet this tool produced must never be packed into the next sheet: the
+# sprites of the old sheet would be copied over and over, one extra copy per
+# run. The registry is a small sidecar in the folder, so the rule also holds
+# for sheets that were packed in an earlier session.
+
+func _is_generated_sheet(abs_path: String) -> bool:
+	if _generated_sheets.has(abs_path):
+		return true
+	return _registry_lists(abs_path)
+
+func _register_generated_sheet(abs_path: String, source_dir: String) -> void:
+	_generated_sheets[abs_path] = true
+	_add_to_registry(abs_path.get_base_dir(), abs_path.get_file())
+	if source_dir != "" and source_dir.simplify_path() != abs_path.get_base_dir().simplify_path():
+		# The sheet may live elsewhere, but a copy of it in the source folder
+		# must not be packed again either.
+		_add_to_registry(source_dir, abs_path.get_file())
+
+func _add_to_registry(dir_path: String, file_name: String) -> void:
+	var registry_path := dir_path.path_join(PACK_REGISTRY_NAME)
+	var registry := _read_json(registry_path)
+	if registry.is_empty():
+		registry = {"version": 1, "sheets": []}
+	var sheets: Array = registry.get("sheets", [])
+	if not sheets.has(file_name):
+		sheets.append(file_name)
+		sheets.sort()
+	registry["sheets"] = sheets
+	_write_json(registry_path, registry)
+
+func _registry_lists(abs_path: String) -> bool:
+	var registry := _read_json(abs_path.get_base_dir().path_join(PACK_REGISTRY_NAME))
+	if registry.is_empty():
+		return false
+	var sheets: Array = registry.get("sheets", [])
+	return sheets.has(abs_path.get_file())
+
+func _read_json(path: String) -> Dictionary:
+	var text := _read_text(path)
+	if text == "":
+		return {}
+	var parsed = JSON.parse_string(text)
+	return parsed if parsed is Dictionary else {}
+
+func _write_json(path: String, data: Dictionary) -> void:
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		push_warning("AtlasPacker: could not write %s (%s)" % [path, error_string(FileAccess.get_open_error())])
+		return
+	f.store_string(JSON.stringify(data, "\t"))
+	f.flush()
+	f.close()
+	print("AtlasPacker: wrote %s" % path)
 
 #endregion
 

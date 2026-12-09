@@ -105,20 +105,20 @@ scroll_following = true
 [node name="PackDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
 title = "Pack Selected Atlas"
-file_mode = 4
-access = 1
+file_mode = 2
+access = 2
 filters = PackedStringArray("*.webp ; WebP Image")
 current_path = "res://Packed.webp"
 
 [node name="DirDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
 title = "Open a Directory"
-file_mode = 2
-access = 1
+file_mode = 3
+access = 2
 
 [node name="PackFolderDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
 title = "Pack Images"
 file_mode = 1
-access = 1
+access = 2
 filters = PackedStringArray("*.png,*.webp,*.jpg,*.jpeg,*.bmp ; Images")
