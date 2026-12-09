@@ -824,8 +824,14 @@ func _unpack_selected() -> void:
 		var out_dir := source_path.get_base_dir()
 		var out_name := String(item["name"])
 		var out_path := out_dir.path_join("%s.webp" % out_name)
-		# Disambiguate if a different slice would overwrite the same filename.
-		if FileAccess.file_exists(_abs_path(out_path)):
+		# Avoid overwriting the source atlas image (e.g. a whole-sheet slice
+		# named the same as its atlas). Also disambiguate same-named slices.
+		var out_abs := _abs_path(out_path)
+		var source_abs := _abs_path(source_path)
+		if out_abs == source_abs:
+			out_path = out_dir.path_join("%s_%s.webp" % [out_name, String(item["index"])])
+			out_abs = _abs_path(out_path)
+		if FileAccess.file_exists(out_abs):
 			var conflict := false
 			for other in items:
 				if other != item and String(other["name"]) == out_name:
@@ -1790,12 +1796,18 @@ func _get_tres_text(path: String) -> String:
 	return txt
 
 func _read_text(abs_path: String) -> String:
+	# Read as raw bytes so a stray invalid UTF-8 byte does not make Godot log
+	# a unicode parse error (and does not mangle the text we may write back).
 	var f := FileAccess.open(abs_path, FileAccess.READ)
 	if f == null:
 		return ""
-	var text := f.get_as_text()
+	var length := f.get_length()
+	var bytes := f.get_buffer(maxi(length, 0))
 	f.close()
-	return text
+	if bytes.is_empty():
+		return ""
+	# Decode without triggering FileAccess.get_as_text()'s UTF-8 parse error.
+	return bytes.get_string_from_utf8()
 
 func _remember_tres(path: String, text: String) -> void:
 	_written_tres[path] = text
@@ -1827,6 +1839,10 @@ func _forge_import(abs_new_image: String, res_new_image: String, parent_image_pa
 	# is the res:// one - that is what Godot expects inside an .import file.
 	var import_path := abs_new_image + ".import"
 	if FileAccess.file_exists(import_path):
+		return
+	# Don't forge a file from itself (can happen when an unpacked slice maps
+	# back to the same image path as its source).
+	if _abs_path(parent_image_path) == abs_new_image.simplify_path():
 		return
 	var text := _read_text(_abs_path(parent_image_path) + ".import")
 	if text == "":
