@@ -80,6 +80,9 @@ var _written_images: Dictionary = {} # image path -> true (import may lag/stale)
 # Sheets this tool produced. A sheet that we generated must never be packed
 # into a new sheet, or the sprites end up nested row after row.
 var _generated_sheets: Dictionary = {} # absolute path -> true
+# The sheet the tool wrote last. It stays on screen even when no .tres points
+# at it yet: a fresh sheet has no slice resources until they are written.
+var _focus_sheet := ""
 
 # Where res:// points for the folder we are scanning.
 # "" means "the project this tool is running in" (editor / in-project use).
@@ -100,6 +103,7 @@ func _ready() -> void:
 	%Pack.pressed.connect(_on_pack_pressed)
 	%PackFolder.pressed.connect(_on_pack_folder_pressed)
 	%Clear.pressed.connect(_clear_selection)
+	%SelectAll.pressed.connect(_select_all)
 	_dir_dialog.dir_selected.connect(_on_dir_selected)
 	_pack_folder_dialog.files_selected.connect(_on_pack_folder_files_selected)
 	_pack_folder_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
@@ -304,36 +308,54 @@ func _scan() -> void:
 				return ra.position.x < rb.position.x
 			return String(a["name"]) < String(b["name"])
 		)
-		var source_key := String(bucket["path"])
-		var loaded_group := _load_group_texture(source_key)
-		var tex: Texture2D = loaded_group["texture"]
-		var tex_size: Vector2i = loaded_group["size"]
-		if tex_size == Vector2i.ZERO:
-			# Fallback: derive size from max region.
-			for item in items:
-				var r: Rect2i = item["region"]
-				tex_size.x = maxi(tex_size.x, r.position.x + r.size.x)
-				tex_size.y = maxi(tex_size.y, r.position.y + r.size.y)
-		var group := {
-			"image_path": source_key,
-			"abs_path": String(key),
-			"texture": tex,
-			"size": tex_size,
-			"pos": Vector2(x, 0),
-			"entries": items,
-		}
+		var group := _make_group(String(bucket["path"]), String(key), items)
+		group["pos"] = Vector2(x, 0)
 		_groups.append(group)
 		for item in items:
 			item["group_index"] = _groups.size() - 1
 			item["index"] = _entries.size()
 			_entries.append(item)
-		x += float(tex_size.x) + GROUP_GAP
+		x += float((group["size"] as Vector2i).x) + GROUP_GAP
+
+	# The sheet the tool wrote last is shown even when nothing references it
+	# yet. Without this a fresh sheet has no group at all and the canvas looks
+	# empty, which reads as "nothing happened".
+	if _focus_sheet != "" and _group_for_path(_focus_sheet).is_empty() and _is_under_root(_focus_sheet, root):
+		var focus_group := _make_group(_focus_sheet, _focus_sheet, [])
+		focus_group["pos"] = Vector2(x, 0)
+		_groups.append(focus_group)
+		x += float((focus_group["size"] as Vector2i).x) + GROUP_GAP
 
 	var base_note := ""
 	if _res_base != "":
 		base_note = " | res:// maps to %s" % _res_base
 	_status.text = "Scanned %d AtlasTexture(s) across %d source image(s). Root: %s%s | written overrides: %d" % [_entries.size(), _groups.size(), root, base_note, _written_tres.size()]
 	_fit_view()
+
+func _make_group(source_key: String, abs_key: String, items: Array) -> Dictionary:
+	# One group per source image: the image itself plus the slices in it.
+	var loaded_group := _load_group_texture(source_key)
+	var tex: Texture2D = loaded_group["texture"]
+	var tex_size: Vector2i = loaded_group["size"]
+	if tex_size == Vector2i.ZERO:
+		# Fallback: derive size from max region.
+		for item in items:
+			var r: Rect2i = item["region"]
+			tex_size.x = maxi(tex_size.x, r.position.x + r.size.x)
+			tex_size.y = maxi(tex_size.y, r.position.y + r.size.y)
+	return {
+		"image_path": source_key,
+		"abs_path": abs_key,
+		"texture": tex,
+		"size": tex_size,
+		"pos": Vector2.ZERO,
+		"entries": items,
+	}
+
+func _is_under_root(abs_path: String, root: String) -> bool:
+	var abs_root := _abs_path(root).simplify_path()
+	var dir := abs_path.get_base_dir().simplify_path()
+	return dir == abs_root or dir.begins_with(abs_root + "/")
 
 func _group_key(path: String) -> String:
 	# One physical image -> one group, whatever path spelling the .tres uses.
@@ -597,6 +619,14 @@ func _entries_at(view_pos: Vector2) -> Array[int]:
 
 #region 🔖 Selection
 
+func _select_all() -> void:
+	# Handy for the in-project flow: repoint every slice of a folder at a new
+	# atlas without clicking 100 slices one by one.
+	for i in _entries.size():
+		_selected[i] = true
+	_status.text = "Selected %d slice(s). Press Pack to write them into a new atlas." % _selected.size()
+	_canvas.queue_redraw()
+
 func _clear_selection() -> void:
 	_selected.clear()
 	_target_group_index = -1
@@ -652,7 +682,7 @@ func _unpack_selected() -> void:
 		if save_err != OK:
 			_status.text = "Unpack: could not save %s (%s)" % [out_path, error_string(save_err)]
 			return
-		_forge_import(out_path, source_path)
+		_forge_import(_abs_path(out_path), out_path, source_path)
 		var tex_uid := _uid_or_empty(out_path)
 		var tres_text := _make_atlas_tres(tres_uid, tex_uid, out_path, Rect2i(Vector2i.ZERO, region.size))
 		if _write_text_file(tres_path, tres_text):
@@ -660,7 +690,8 @@ func _unpack_selected() -> void:
 		_mark_written_image(out_path)
 		print("Unpack: %s -> %s" % [tres_path, out_path])
 
-	call_deferred("_refresh_after_write", "Unpack: processed %d slice(s), rewrote %d .tres file(s)." % [items.size(), wrote])
+	var focus_dir := String(items[0]["source_image_path"]).get_base_dir()
+	call_deferred("_refresh_after_write", "Unpack: processed %d slice(s), rewrote %d .tres file(s)." % [items.size(), wrote], focus_dir)
 
 #endregion
 
@@ -776,13 +807,12 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 		return
 	filtered.sort()
 
-	# --- 2. res:// mapping for this folder (local, never global) -----------
-	# The tool may be scanning a different project or a loose folder, so the
-	# mapping used for the files we write is derived here instead of being
-	# pushed into the global _res_base, which would silently change what
-	# res:// means for the rest of the session.
-	var base_dir := filtered[0].get_base_dir().simplify_path()
-	var pack_base := _resolve_res_base(base_dir)
+	# --- 2. where the result goes ----------------------------------------
+	# The atlas and its slice resources form one bundle in the folder the
+	# atlas was saved to. The folder the source images live in is never
+	# written to, so packing a folder of loose images cannot disturb it.
+	var dest_dir := abs_out.get_base_dir().simplify_path()
+	var dest_base := _resolve_res_base(dest_dir)
 
 	# --- 3. load the pixels ----------------------------------------------
 	var packed_items: Array[Dictionary] = []
@@ -816,29 +846,35 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 		_status.text = "Pack Images: could not save %s (%s)" % [out_path, error_string(save_err)]
 		return
 	_mark_written_image(out_path)
-	_register_generated_sheet(abs_out, base_dir)
+	_register_generated_sheet(abs_out, "")
+	_focus_sheet = abs_out
 
-	var atlas_res_path := _res_path_for(abs_out, pack_base)
+	var atlas_res_path := _res_path_for(abs_out, dest_base)
 	# Only forge an import file when the sheet really lives in the running
 	# project: a res:// path is meaningless in a project we are not part of.
 	if ProjectSettings.localize_path(abs_out).begins_with("res://"):
-		_forge_import(atlas_res_path, String(packed_items[0]["source_path"]))
+		_forge_import(abs_out, atlas_res_path, String(packed_items[0]["source_path"]))
 	var tex_uid := _uid_or_empty(atlas_res_path)
 	if tex_uid == "":
 		tex_uid = _uid_or_empty(abs_out)
 
-	# --- 5. one AtlasTexture .tres per packed image -----------------------
+	# --- 5. one AtlasTexture .tres per packed image, in the bundle --------
 	var wrote := 0
 	var skipped := 0
+	var skipped_atlases: Array[String] = []
+	var used_names: Dictionary = {}
 	for i in packed_items.size():
 		var item: Dictionary = packed_items[i]
 		var dst: Rect2i = rects[i]
 		var source_abs := String(item["source_path"]).simplify_path()
-		var tres_path := source_abs.get_base_dir().path_join("%s.tres" % String(item["name"]))
-		if not _may_overwrite_tres(tres_path, source_abs, abs_out, pack_base):
+		var tres_path := dest_dir.path_join("%s.tres" % _unique_tres_name(String(item["name"]), used_names))
+		var conflict := _tres_conflict_reason(tres_path, source_abs, abs_out, dest_base)
+		if conflict != "":
 			skipped += 1
+			if not skipped_atlases.has(conflict):
+				skipped_atlases.append(conflict)
 			continue
-		var tres_res_path := _res_path_for(tres_path, pack_base)
+		var tres_res_path := _res_path_for(tres_path, dest_base)
 		var tres_uid := _uid_for_path(tres_res_path)
 		if tres_uid == "":
 			tres_uid = _uid_from_tres_text(tres_path)
@@ -846,32 +882,46 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 		if _write_text_file(tres_path, tres_text):
 			wrote += 1
 
-	var msg := "Pack Images: packed %d image(s) -> %s (%dx%d), wrote %d .tres file(s)." % [packed_items.size(), out_path, sheet_size.x, sheet_size.y, wrote]
+	var msg := "Pack Images: packed %d image(s) -> %s (%dx%d), wrote %d .tres file(s) in %s." % [packed_items.size(), out_path, sheet_size.x, sheet_size.y, wrote, dest_dir]
 	if skipped_sheets > 0:
 		msg += " Skipped %d sheet(s) this tool had packed before (packing them again would copy the sprites into the new sheet)." % skipped_sheets
 	if skipped > 0:
-		msg += " Left %d existing .tres file(s) alone: they point into another atlas." % skipped
-	msg += "\nThe original images were kept. Delete them yourself if you want the sheet to be the only copy."
-	call_deferred("_refresh_after_write", msg)
+		msg += " Left %d existing .tres file(s) alone (%s)." % [skipped, ", ".join(skipped_atlases.slice(0, 3))]
+	msg += "\nThe folder the images came from was not touched. The original images were kept: delete them yourself if you want the sheet to be the only copy."
+	call_deferred("_refresh_after_write", msg, out_dir)
 	print(msg)
 
-func _may_overwrite_tres(tres_path: String, source_abs: String, sheet_abs: String, pack_base: String) -> bool:
-	# A .tres that belongs to a different texture must not be overwritten.
-	# Our own .tres (pointing at this image, at the sheet we are writing, or
-	# at an earlier sheet this tool produced) is fair game: that is how a
-	# re-pack keeps the slice resources pointing at the current sheet.
+func _unique_tres_name(base_name: String, used: Dictionary) -> String:
+	# Two images from different folders can share a name. The .tres files all
+	# live in one folder now, so one of them needs a suffix.
+	var name := base_name
+	var n := 2
+	while used.has(name):
+		name = "%s_%d" % [base_name, n]
+		n += 1
+	used[name] = true
+	return name
+
+func _tres_conflict_reason(tres_path: String, source_abs: String, sheet_abs: String, pack_base: String) -> String:
+	# "" when the .tres may be rewritten, otherwise the reason it was left
+	# alone. A .tres that belongs to a different texture must not be
+	# overwritten. Our own .tres (pointing at this image, at the sheet we are
+	# writing, or at an earlier sheet this tool produced) is fair game: that
+	# is how a re-pack keeps the slice resources pointing at the current sheet.
 	var existing := _read_text(tres_path)
 	if existing == "":
-		return true
+		return ""
 	if not existing.begins_with('[gd_resource type="AtlasTexture"'):
-		return false
+		return "not AtlasTexture resources"
 	var ref := _parse_ext_resource_ref(existing, "atlas")
 	if ref == "":
-		return true
+		return ""
 	var ref_abs := _abs_with_base(ref, pack_base).simplify_path()
 	if ref_abs == source_abs or ref_abs == sheet_abs:
-		return true
-	return _is_generated_sheet(ref_abs)
+		return ""
+	if _is_generated_sheet(ref_abs):
+		return ""
+	return "point into " + ref
 
 func _default_pack_path() -> String:
 	# Save next to the folder being scanned, not next to the executable: in a
@@ -966,9 +1016,10 @@ func _pack_selected(out_path: String) -> void:
 		return
 	_mark_written_image(out_path)
 	_register_generated_sheet(abs_out, out_dir)
+	_focus_sheet = abs_out
 	var atlas_res_path := _res_path_for(abs_out, _res_base)
 	if ProjectSettings.localize_path(abs_out).begins_with("res://"):
-		_forge_import(atlas_res_path, String(packed_items[0]["item"]["source_image_path"]))
+		_forge_import(abs_out, atlas_res_path, String(packed_items[0]["item"]["source_image_path"]))
 	var tex_uid := _uid_or_empty(atlas_res_path)
 	if tex_uid == "":
 		tex_uid = _uid_or_empty(abs_out)
@@ -987,7 +1038,7 @@ func _pack_selected(out_path: String) -> void:
 			wrote += 1
 
 	var msg := "Pack: wrote %s (%dx%d), rewrote %d/%d .tres file(s)." % [out_path, canvas.get_width(), canvas.get_height(), wrote, packed_items.size()]
-	call_deferred("_refresh_after_write", msg)
+	call_deferred("_refresh_after_write", msg, out_dir)
 	print(msg)
 
 func _group_for_path(abs_path: String) -> Dictionary:
@@ -1377,10 +1428,12 @@ func _write_text_file(path: String, text: String) -> bool:
 	print("AtlasPacker: wrote %s" % path)
 	return true
 
-func _forge_import(new_image_path: String, parent_image_path: String) -> void:
+func _forge_import(abs_new_image: String, res_new_image: String, parent_image_path: String) -> void:
 	# Forge a .import sidecar so Godot can recognize a newly created image
 	# without a manual reimport/restart. Copies settings from the parent image.
-	var import_path := _abs_path(new_image_path) + ".import"
+	# The sidecar lives next to the absolute path, while the path it points at
+	# is the res:// one - that is what Godot expects inside an .import file.
+	var import_path := abs_new_image + ".import"
 	if FileAccess.file_exists(import_path):
 		return
 	var text := _read_text(_abs_path(parent_image_path) + ".import")
@@ -1394,12 +1447,12 @@ func _forge_import(new_image_path: String, parent_image_path: String) -> void:
 		return
 	var new_uid := ResourceUID.id_to_text(ResourceUID.create_id())
 	var old_hash := old_source.md5_text()
-	var new_hash := new_image_path.md5_text()
+	var new_hash := res_new_image.md5_text()
 	var old_dest_name := old_source.get_file() + "-" + old_hash + ".ctex"
-	var new_dest_name := new_image_path.get_file() + "-" + new_hash + ".ctex"
+	var new_dest_name := res_new_image.get_file() + "-" + new_hash + ".ctex"
 
 	text = RegEx.create_from_string('(?m)^uid="[^"]+"').sub(text, 'uid="%s"' % new_uid, true)
-	text = text.replace('source_file="%s"' % old_source, 'source_file="%s"' % new_image_path)
+	text = text.replace('source_file="%s"' % old_source, 'source_file="%s"' % res_new_image)
 	text = text.replace(old_dest_name, new_dest_name)
 	# Fallback: replace any remaining old hash occurrences.
 	if old_hash != new_hash:
@@ -1407,7 +1460,7 @@ func _forge_import(new_image_path: String, parent_image_path: String) -> void:
 
 	var f := FileAccess.open(import_path, FileAccess.WRITE)
 	if f == null:
-		push_warning("AtlasPacker: could not forge import for %s" % new_image_path)
+		push_warning("AtlasPacker: could not forge import for %s" % res_new_image)
 		return
 	f.store_string(text)
 	f.flush()
@@ -1488,11 +1541,25 @@ func _request_editor_rescan() -> void:
 	if fs != null and fs.has_method("scan"):
 		fs.call("scan")
 
-func _refresh_after_write(message: String) -> void:
+func _refresh_after_write(message: String, focus_dir: String = "") -> void:
 	# The single end-of-write path: let the editor re-import the new images,
 	# rebuild the atlas list, then report what happened.
 	_request_editor_rescan()
+	var parts: Array[String] = [message]
+	if focus_dir != "":
+		# Point the scan at what was just written, so the new sheet shows up
+		# on the canvas instead of an empty view.
+		parts.append("Showing %s (just written)." % _focus_dir(focus_dir))
 	_scan()
-	_status.text = message + "\n" + _status.text
+	parts.append(_status.text)
+	_status.text = "\n".join(parts)
+
+func _focus_dir(dir_path: String) -> String:
+	# Point the scan at a folder: res:// when it sits inside the running
+	# project, the absolute path otherwise.
+	var abs_dir := _abs_path(dir_path).simplify_path()
+	var localized := ProjectSettings.localize_path(abs_dir)
+	_root_input.text = localized if localized.begins_with("res://") else abs_dir
+	return _root_input.text
 
 #endregion
