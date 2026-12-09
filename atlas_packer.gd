@@ -12,9 +12,25 @@ extends Control
 const DEFAULT_ROOT := ""
 const DEFAULT_PACK_OUTPUT := "res://Packed.webp"
 const PACK_FILE_NAME := "Packed.webp"
-# Sidecar that remembers which files in a folder this tool produced, so a
-# sheet is never packed into the next sheet.
-const PACK_REGISTRY_NAME := ".atlas_packer.json"
+# Which files in a folder this tool produced, so a sheet is never packed into
+# the next sheet: the sprites of the old sheet would be copied again and again.
+#
+# The list lives in the app's own data folder now, so a project folder stays
+# clean. The old sidecar that sat in the folder is read once to move its
+# contents over and is then removed.
+const LEGACY_PACK_REGISTRY_NAME := ".atlas_packer.json"
+const USER_PACK_REGISTRY := "user://atlas_packer_registry.json"
+
+# Sheet sizes that can be picked with one click. A height of 0 means the sheet
+# grows downwards as needed.
+const SIZE_PRESETS := [
+	{"label": "Custom", "width": 0, "height": 0},
+	{"label": "Free (grows down)", "width": 0, "height": 0},
+	{"label": "512 x 512", "width": 512, "height": 512},
+	{"label": "1024 x 1024", "width": 1024, "height": 1024},
+	{"label": "2048 x 2048", "width": 2048, "height": 2048},
+	{"label": "4096 x 4096", "width": 4096, "height": 4096},
+]
 
 # layout
 const PAD := 24.0
@@ -89,6 +105,10 @@ var _output_mode: int = OutputMode.SLICES_PER_TILE
 # Packing numbers, editable in the top bar.
 var _gutter: int = PACK_GUTTER
 var _sheet_width: int = PACK_MAX_WIDTH
+var _sheet_height: int = 0 # 0 = the sheet grows downwards
+# True while a size preset is applied, so the spin boxes do not fight back and
+# turn the preset into "Custom" again.
+var _applying_preset := false
 
 # written this session: the editor cache is stale for these
 var _written_tres: Dictionary = {} # tres_path -> written text
@@ -99,6 +119,13 @@ var _generated_sheets: Dictionary = {} # absolute path -> true
 # The sheet the tool wrote last. It stays on screen even when no .tres points
 # at it yet: a fresh sheet has no slice resources until they are written.
 var _focus_sheet := ""
+
+# Every .tres that was found during the last scan. Kept so the tool can ask
+# the question "does anything still point at this sheet?" without walking the
+# whole folder again for every sheet.
+var _scanned_tres_paths: Array[String] = []
+# The .tres files per folder, cached for the same reason.
+var _tres_cache: Dictionary = {}
 
 # Where res:// points for the folder we are scanning.
 # "" means "the project this tool is running in" (editor / in-project use).
@@ -125,6 +152,25 @@ func _ready() -> void:
 	%Gutter.value_changed.connect(_on_gutter_changed)
 	%SheetWidth.value = _sheet_width
 	%SheetWidth.value_changed.connect(_on_sheet_width_changed)
+	_fill_size_presets()
+	var height_box := _ui("%SheetHeight") as SpinBox
+	if height_box != null:
+		height_box.value = _sheet_height
+		height_box.value_changed.connect(_on_sheet_height_changed)
+	var preset_button := _ui("%SizePreset") as OptionButton
+	if preset_button != null:
+		preset_button.item_selected.connect(_on_size_preset_selected)
+	var snap_button := _ui("%SnapTogether") as Button
+	if snap_button != null:
+		snap_button.pressed.connect(_snap_together)
+	var clean_button := _ui("%CleanUnused") as Button
+	if clean_button != null:
+		clean_button.pressed.connect(_clean_unused_sheets)
+	# Files that are dropped on the window are packed like "Pack Images" does.
+	if _canvas.has_method("set_drag_forwarding"):
+		# The canvas covers the whole window, so the drops are handled through
+		# it instead of only over the bars.
+		_canvas.set_drag_forwarding(Callable(self, "_forward_drag_data"), Callable(self, "_can_drop_data"), Callable(self, "_drop_data"))
 	_browse_dialog.dir_selected.connect(_on_dir_selected)
 	_pack_images_dialog.files_selected.connect(_on_pack_folder_files_selected)
 	_pack_images_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
@@ -196,6 +242,12 @@ func _is_root_dir_arg(value: String) -> bool:
 func _on_pixel_art_toggled(checked: bool) -> void:
 	_apply_pixel_art(checked)
 
+func _ui(node_name: String) -> Node:
+	# A node of the scene, or null when an older copy of the scene is used without
+	# it. Every control that was added later is optional that way, so the tool
+	# still runs in a project that has an older scene file.
+	return get_node_or_null(NodePath(node_name))
+
 func _apply_pixel_art(checked: bool) -> void:
 	# Live pixel-art preview: nearest filtering + 2D snapping.
 	_canvas.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if checked else CanvasItem.TEXTURE_FILTER_LINEAR
@@ -252,8 +304,12 @@ func _scan() -> void:
 		return
 	_res_base = _resolve_res_base(root)
 	var tres_paths := _list_tres_files(root)
+	_scanned_tres_paths = tres_paths
+	_tres_cache.clear()
+	# The old sidecar is moved into the app data, so a project folder does not
+	# keep a file that only this tool cared about.
+	var migrated := _migrate_legacy_registries(root)
 	var by_source: Dictionary = {}
-
 	# First pass: collect AtlasTexture entries and mark mid-level textures.
 	#
 	# NOTE: the entries are read with _read_atlas_entry(), which parses the .tres
@@ -350,7 +406,11 @@ func _scan() -> void:
 	var base_note := ""
 	if _res_base != "":
 		base_note = " | res:// maps to %s" % _res_base
+	if migrated > 0:
+		base_note += " | moved %d old .atlas_packer.json into the app data" % migrated
 	_status.text = "Scanned %d AtlasTexture(s) across %d source image(s). Root: %s%s | written overrides: %d" % [_entries.size(), _groups.size(), root, base_note, _written_tres.size()]
+	if _groups.size() > 1:
+		_status.text += "\n%d sheet(s) found. \"Snap Together\" merges them into one." % _groups.size()
 	_fit_view()
 
 func _make_group(source_key: String, abs_key: String, items: Array) -> Dictionary:
@@ -648,6 +708,61 @@ func _on_gutter_changed(value: float) -> void:
 func _on_sheet_width_changed(value: float) -> void:
 	# How wide the sheet may grow before it wraps to the next row.
 	_sheet_width = maxi(64, int(value))
+	if not _applying_preset:
+		_mark_size_custom()
+
+func _on_sheet_height_changed(value: float) -> void:
+	# How tall the sheet may grow. 0 means it grows as far as it needs.
+	_sheet_height = maxi(0, int(value))
+	if not _applying_preset:
+		_mark_size_custom()
+
+func _fill_size_presets() -> void:
+	# The size list is built here, so an older scene file without it still
+	# works.
+	var preset_button := _ui("%SizePreset") as OptionButton
+	if preset_button == null:
+		return
+	preset_button.clear()
+	for preset in SIZE_PRESETS:
+		preset_button.add_item(String(preset["label"]))
+	preset_button.select(1)
+
+func _on_size_preset_selected(index: int) -> void:
+	# One click for a common size, like a 1024 x 1024 atlas.
+	if index <= 0 or index >= SIZE_PRESETS.size():
+		return
+	var preset: Dictionary = SIZE_PRESETS[index]
+	_applying_preset = true
+	var width: int = int(preset["width"])
+	var height: int = int(preset["height"])
+	if index == 1:
+		# Free: the sheet grows downwards, the width stays as it is.
+		height = 0
+	if width > 0:
+		_sheet_width = width
+		var width_box := _ui("%SheetWidth") as SpinBox
+		if width_box != null:
+			width_box.value = width
+	if index == 1 or height > 0:
+		_sheet_height = height
+		var height_box := _ui("%SheetHeight") as SpinBox
+		if height_box != null:
+			height_box.value = height
+	_applying_preset = false
+	_status.text = "Sheet size: %s" % _size_label()
+
+func _mark_size_custom() -> void:
+	# The width or the height was changed by hand, so the preset no longer
+	# says what is going to happen.
+	var preset_button := _ui("%SizePreset") as OptionButton
+	if preset_button != null and preset_button.selected != 0:
+		preset_button.select(0)
+
+func _size_label() -> String:
+	if _sheet_height <= 0:
+		return "%d px wide (grows down)" % _sheet_width
+	return "%d x %d" % [_sheet_width, _sheet_height]
 
 func _on_output_mode_selected(index: int) -> void:
 	_output_mode = index
@@ -805,14 +920,7 @@ func _on_pack_folder_files_selected(paths: PackedStringArray) -> void:
 	if files.is_empty():
 		return
 	# Remember selected files; ask where to save the atlas sheet.
-	_pack_folder_files = files
-	var default_dir := _abs_path(files[0]).get_base_dir()
-	var default_path := default_dir.path_join(PACK_FILE_NAME)
-	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
-		DisplayServer.file_dialog_show("Save Packed Atlas", default_dir, PACK_FILE_NAME, false, DisplayServer.FILE_DIALOG_MODE_SAVE_FILE, PackedStringArray(["*.webp ; WebP Image"]), _on_native_pack_file_selected)
-		return
-	_pack_dialog.current_path = default_path
-	_pack_dialog.popup_centered()
+	_ask_pack_images_output(files)
 
 func _pack_images(image_paths: Array[String], out_path: String) -> void:
 	# Pack loose images into one sheet and give every image its own
@@ -853,6 +961,7 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 	# written to, so packing a folder of loose images cannot disturb it.
 	var dest_dir := abs_out.get_base_dir().simplify_path()
 	var dest_base := _resolve_res_base(dest_dir)
+	var source_dir := filtered[0].get_base_dir()
 
 	# --- 3. load the pixels ----------------------------------------------
 	var packed_items: Array[Dictionary] = []
@@ -862,8 +971,11 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 			_status.text = "Pack Images: could not read image %s" % img_path
 			return
 		packed_items.append({
+			"item_index": packed_items.size(),
+			"entries": [],
 			"name": img_path.get_file().get_basename(),
 			"source_path": img_path,
+			"source_abs": img_path,
 			"image": image,
 			"size": image.get_size(),
 		})
@@ -876,35 +988,20 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 		print(sep_msg)
 		return
 
-	# --- 4. build and save the sheet --------------------------------------
-	var placement := _shelf_pack(packed_items, _sheet_width)
-	var sheet_size: Vector2i = placement["size"]
-	var rects: Array = placement["rects"]
-	var canvas := Image.create_empty(sheet_size.x, sheet_size.y, false, Image.FORMAT_RGBA8)
-	canvas.fill(Color(0, 0, 0, 0))
-	for i in packed_items.size():
-		var img: Image = packed_items[i]["image"]
-		canvas.blit_rect(img, Rect2i(Vector2i.ZERO, img.get_size()), (rects[i] as Rect2i).position)
-
-	var out_dir := abs_out.get_base_dir()
-	if not DirAccess.dir_exists_absolute(out_dir):
-		DirAccess.make_dir_recursive_absolute(out_dir)
-	var save_err := canvas.save_webp(abs_out, false, 1.0)
-	if save_err != OK:
-		_status.text = "Pack Images: could not save %s (%s)" % [out_path, error_string(save_err)]
+	# --- 4. build and save the sheet(s) ----------------------------------
+	var plan := _layout_rows(_shelf_rows(packed_items, _sheet_width), _sheet_height, 0, false)
+	var result := _write_sheet_set(plan, abs_out, null, source_dir)
+	if not result["ok"]:
+		_status.text = "Pack Images: %s" % result["error"]
 		return
-	_mark_written_image(out_path)
-	_register_generated_sheet(abs_out, "")
-	_focus_sheet = abs_out
+	var sheet_paths: Array = result["sheets"]
+	var sheet_of: Dictionary = result["sheet_of"]
+	var rects: Dictionary = result["rects"]
 
-	var atlas_res_path := _res_path_for(abs_out, dest_base)
-	# Only forge an import file when the sheet really lives in the running
-	# project: a res:// path is meaningless in a project we are not part of.
-	if ProjectSettings.localize_path(abs_out).begins_with("res://"):
-		_forge_import(abs_out, atlas_res_path, String(packed_items[0]["source_path"]))
-	var tex_uid := _uid_or_empty(atlas_res_path)
-	if tex_uid == "":
-		tex_uid = _uid_or_empty(abs_out)
+	for sheet_abs in sheet_paths:
+		var atlas_res_path := _res_path_for(String(sheet_abs), dest_base)
+		if ProjectSettings.localize_path(String(sheet_abs)).begins_with("res://"):
+			_forge_import(String(sheet_abs), atlas_res_path, String(packed_items[0]["source_path"]))
 
 	# --- 5. the slice resources -----------------------------------------
 	var wrote := 0
@@ -916,13 +1013,14 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 			pass # the atlas image is the whole output
 		OutputMode.SPRITE_FRAMES:
 			# One file that holds every slice as a frame.
-			wrote = _write_sprite_frames(packed_items, rects, abs_out, atlas_res_path, tex_uid, dest_dir, dest_base)
+			wrote = _write_sprite_frames(packed_items, result, abs_out, dest_dir, dest_base)
 		_:
 			# One AtlasTexture .tres per image, next to the atlas.
 			for i in packed_items.size():
 				var item: Dictionary = packed_items[i]
 				var dst: Rect2i = rects[i]
-				var source_abs := String(item["source_path"]).simplify_path()
+				var sheet_abs := String(sheet_paths[int(sheet_of[i])])
+				var source_abs := String(item["source_abs"]).simplify_path()
 				var tres_path := dest_dir.path_join("%s.tres" % _unique_name(String(item["name"]), used_names))
 				var conflict := _tres_conflict_reason(tres_path, source_abs, abs_out, dest_base)
 				if conflict != "":
@@ -934,24 +1032,35 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 				var tres_uid := _uid_for_path(tres_res_path)
 				if tres_uid == "":
 					tres_uid = _uid_from_tres_text(tres_path)
+				var atlas_res_path := _res_path_for(sheet_abs, dest_base)
+				var tex_uid := _uid_or_empty(atlas_res_path)
+				if tex_uid == "":
+					tex_uid = _uid_or_empty(sheet_abs)
 				var tres_text := _make_atlas_tres(tres_uid, tex_uid, atlas_res_path, dst)
 				if _write_text_file(tres_path, tres_text):
 					wrote += 1
 
+	var names: Array[String] = []
+	var sizes: Array = result["sizes"]
+	for i in sheet_paths.size():
+		var sz: Vector2i = sizes[i]
+		names.append("%s (%dx%d)" % [String(sheet_paths[i]).get_file(), sz.x, sz.y])
+
 	var msg := ""
 	match _output_mode:
 		OutputMode.ATLAS_ONLY:
-			msg = "Pack Images: packed %d image(s) -> %s (%dx%d). No slice resources." % [packed_items.size(), out_path, sheet_size.x, sheet_size.y]
+			msg = "Pack Images: packed %d image(s) -> %s. No slice resources." % [packed_items.size(), ", ".join(names)]
 		OutputMode.SPRITE_FRAMES:
-			msg = "Pack Images: packed %d image(s) -> %s (%dx%d), wrote %d frame(s) into one SpriteFrames file." % [packed_items.size(), out_path, sheet_size.x, sheet_size.y, wrote]
+			msg = "Pack Images: packed %d image(s) -> %s, wrote one SpriteFrames file with %d frame(s)." % [packed_items.size(), ", ".join(names), packed_items.size()]
 		_:
-			msg = "Pack Images: packed %d image(s) -> %s (%dx%d), wrote %d .tres file(s) in %s." % [packed_items.size(), out_path, sheet_size.x, sheet_size.y, wrote, dest_dir]
+
+			msg = "Pack Images: packed %d image(s) -> %s, wrote %d .tres file(s) in %s." % [packed_items.size(), ", ".join(names), wrote, dest_dir]
 	if skipped_sheets > 0:
 		msg += " Skipped %d sheet(s) this tool had packed before (packing them again would copy the sprites into the new sheet)." % skipped_sheets
 	if skipped > 0:
 		msg += " Left %d existing .tres file(s) alone (%s)." % [skipped, ", ".join(skipped_atlases.slice(0, 3))]
 	msg += "\nThe folder the images came from was not touched. The original images were kept: delete them yourself if you want the sheet to be the only copy."
-	call_deferred("_refresh_after_write", msg, out_dir)
+	call_deferred("_refresh_after_write", msg, dest_dir)
 	print(msg)
 
 func _unique_name(base_name: String, used: Dictionary) -> String:
@@ -982,41 +1091,56 @@ func _write_separate_images(items: Array[Dictionary], dest_dir: String) -> int:
 		wrote += 1
 	return wrote
 
-func _write_sprite_frames(items: Array[Dictionary], rects: Array, sheet_abs: String, sheet_res_path: String, sheet_uid: String, dest_dir: String, dest_base: String) -> int:
-	# One SpriteFrames file that holds every slice as a frame. The sheet is
-	# referenced once; Godot stores a frame that is a region of a texture as
-	# an AtlasTexture, so the regions live inline in this one file.
+func _write_sprite_frames(items: Array[Dictionary], result: Dictionary, sheet_abs: String, dest_dir: String, dest_base: String) -> int:
+	# One SpriteFrames file that holds every slice as a frame. The sheets are
+	# referenced once each; Godot stores a frame that is a region of a texture
+	# as an AtlasTexture, so the regions live inline in this one file.
+	var sheet_paths: Array = result["sheets"]
+	var sheet_of: Dictionary = result["sheet_of"]
+	var rects: Dictionary = result["rects"]
+	var sheet_res: Array = []
+	var sheet_uids: Array = []
+	for path in sheet_paths:
+		var res_path := _res_path_for(String(path), dest_base)
+		sheet_res.append(res_path)
+		sheet_uids.append(_uid_or_empty(res_path))
 	var frames: Array[Dictionary] = []
 	for i in items.size():
-		frames.append({"name": String(items[i]["name"]), "rect": rects[i]})
-	var tres_path := dest_dir.path_join("%s.tres" % sheet_abs.get_file().get_basename())
+		frames.append({"name": String(items[i]["name"]), "rect": rects[i], "sheet": sheet_of[i]})
+	var tres_path := dest_dir.path_join("%s.tres" % String(sheet_abs).get_file().get_basename())
 	var tres_res_path := _res_path_for(tres_path, dest_base)
 	var tres_uid := _uid_for_path(tres_res_path)
 	if tres_uid == "":
 		tres_uid = _uid_from_tres_text(tres_path)
-	var text := _make_sprite_frames_tres(tres_uid, sheet_res_path, sheet_uid, frames)
+	var text := _make_sprite_frames_tres(tres_uid, sheet_res, sheet_uids, frames)
 	if _write_text_file(tres_path, text):
 		return 1
 	return 0
 
-func _make_sprite_frames_tres(tres_uid: String, sheet_res_path: String, sheet_uid: String, frames: Array[Dictionary]) -> String:
+func _make_sprite_frames_tres(tres_uid: String, sheet_res_paths: Array, sheet_uids: Array, frames: Array[Dictionary]) -> String:
 	var parts: Array[String] = []
-	parts.append('[gd_resource type="SpriteFrames" load_steps=%d format=3' % (frames.size() + 2))
+	parts.append('[gd_resource type="SpriteFrames" load_steps=%d format=3' % (frames.size() + sheet_res_paths.size() + 2))
 	if tres_uid != "":
 		parts.append(' uid="%s"' % tres_uid)
 	parts.append("]\n\n")
-	parts.append('[ext_resource type="Texture2D"')
-	if sheet_uid != "":
-		parts.append(' uid="%s"' % sheet_uid)
-	parts.append(' path="%s" id="1_sheet"]\n\n' % sheet_res_path)
+	for s in sheet_res_paths.size():
+		var uid := ""
+		if s < sheet_uids.size():
+			uid = String(sheet_uids[s])
+		if uid != "":
+			parts.append('[ext_resource type="Texture2D" uid="%s" path="%s" id="%d_sheet"]\n' % [uid, sheet_res_paths[s], s + 1])
+		else:
+			parts.append('[ext_resource type="Texture2D" path="%s" id="%d_sheet"]\n' % [sheet_res_paths[s], s + 1])
+	parts.append("\n")
 	var frame_refs: Array[String] = []
 	for i in frames.size():
 		var frame: Dictionary = frames[i]
 		var sub_id := "AtlasTexture_%d" % i
 		var r: Rect2i = frame["rect"]
+		var sheet_index := int(frame["sheet"])
 		parts.append('[sub_resource type="AtlasTexture" id="%s"]\n' % sub_id)
 		parts.append('resource_name = "%s"\n' % String(frame["name"]))
-		parts.append('atlas = ExtResource("1_sheet")\n')
+		parts.append('atlas = ExtResource("%d_sheet")\n' % (sheet_index + 1))
 		parts.append('region = Rect2(%d, %d, %d, %d)\n\n' % [r.position.x, r.position.y, r.size.x, r.size.y])
 		frame_refs.append('{\n"duration": 1.0,\n"texture": SubResource("%s")\n}' % sub_id)
 	parts.append("[resource]\n")
@@ -1063,103 +1187,75 @@ func _scan_root_dir() -> String:
 	return root
 
 func _pack_selected(out_path: String) -> void:
-	var items := _selected_entries()
-	if items.is_empty():
+	var entries := _selected_entries()
+	if entries.is_empty():
 		_status.text = "Pack: nothing selected."
 		return
 	out_path = out_path.strip_edges()
 	if out_path == "":
 		out_path = DEFAULT_PACK_OUTPUT
+	var abs_out := _abs_path(out_path).simplify_path()
 
-	# Load pixels for each selected entry.
-	var packed_items: Array[Dictionary] = []
-	for item in items:
-		var source_image := _load_image(String(item["source_image_path"]))
-		if source_image == null:
-			_status.text = "Pack: missing source image %s" % item["source_image_path"]
-			return
-		var region: Rect2i = item["region"]
-		if not _region_fits(source_image, region):
-			_status.text = "Pack: region %s outside %s for %s" % [region, item["source_image_path"], item["tres_path"]]
-			return
-		packed_items.append({
-			"item": item,
-			"image": source_image.get_region(region),
-			"size": region.size,
-		})
+	# Load the pixels. Slices that show the same part of the same image are
+	# copied once and share one spot on the sheet.
+	var packed_items := _build_pixel_items(entries)
+	if packed_items.is_empty():
+		return
 
 	# Packing into an existing group sheet (attach-back anchor)?
-	var abs_out := _abs_path(out_path).simplify_path()
 	var target_group := _group_for_path(abs_out)
-	var canvas: Image = null
+	var existing: Image = null
 	var base_y := 0
 	var max_w := _sheet_width
 	if not target_group.is_empty():
-		var existing := _load_image(String(target_group.get("image_path", out_path)))
-		if existing != null:
-			canvas = existing.duplicate()
+		var old_image := _load_image(String(target_group.get("image_path", out_path)))
+		if old_image != null:
+			existing = old_image.duplicate()
 			# Keep a gutter between the old content and the new block, so the
 			# two cannot bleed into each other.
-			base_y = canvas.get_height() + _gutter
-			max_w = maxi(canvas.get_width(), _sheet_width)
+			base_y = existing.get_height() + _gutter
+			max_w = maxi(existing.get_width(), _sheet_width)
 		else:
 			var sz: Vector2i = target_group.get("size", Vector2i(_sheet_width, _sheet_width))
-			canvas = Image.create_empty(maxi(sz.x, _sheet_width), maxi(sz.y, 1), false, Image.FORMAT_RGBA8)
-			canvas.fill(Color(0, 0, 0, 0))
+			existing = Image.create_empty(maxi(sz.x, _sheet_width), maxi(sz.y, 1), false, Image.FORMAT_RGBA8)
+			existing.fill(Color(0, 0, 0, 0))
 			max_w = maxi(sz.x, _sheet_width)
 
-	var placement := _shelf_pack(packed_items, max_w)
-	var rects: Array = placement["rects"]
-	var sheet_size: Vector2i = placement["size"]
-	if canvas == null:
-		canvas = Image.create_empty(sheet_size.x, sheet_size.y, false, Image.FORMAT_RGBA8)
-		canvas.fill(Color(0, 0, 0, 0))
-	else:
-		var needed_h := base_y + sheet_size.y
-		if needed_h > canvas.get_height():
-			var grown := Image.create_empty(canvas.get_width(), needed_h, false, Image.FORMAT_RGBA8)
-			grown.fill(Color(0, 0, 0, 0))
-			grown.blit_rect(canvas, Rect2i(Vector2i.ZERO, canvas.get_size()), Vector2i.ZERO)
-			canvas = grown
-
-	for i in packed_items.size():
-		var dst: Rect2i = rects[i]
-		dst.position.y += base_y
-		var img: Image = packed_items[i]["image"]
-		canvas.blit_rect(img, Rect2i(Vector2i.ZERO, img.get_size()), dst.position)
-
-	var out_dir := abs_out.get_base_dir()
-	if not DirAccess.dir_exists_absolute(out_dir):
-		DirAccess.make_dir_recursive_absolute(out_dir)
-	var save_err := canvas.save_webp(abs_out, false, 1.0)
-	if save_err != OK:
-		_status.text = "Pack: could not save %s (%s)" % [out_path, error_string(save_err)]
+	var plan := _layout_rows(_shelf_rows(packed_items, max_w), _sheet_height, base_y, existing != null)
+	var result := _write_sheet_set(plan, abs_out, existing)
+	if not result["ok"]:
+		_status.text = "Pack: %s" % result["error"]
 		return
-	_mark_written_image(out_path)
-	_register_generated_sheet(abs_out, out_dir)
-	_focus_sheet = abs_out
-	var atlas_res_path := _res_path_for(abs_out, _res_base)
-	if ProjectSettings.localize_path(abs_out).begins_with("res://"):
-		_forge_import(abs_out, atlas_res_path, String(packed_items[0]["item"]["source_image_path"]))
-	var tex_uid := _uid_or_empty(atlas_res_path)
-	if tex_uid == "":
-		tex_uid = _uid_or_empty(abs_out)
+	var sheet_paths: Array = result["sheets"]
+	var sheet_of: Dictionary = result["sheet_of"]
+	var rects: Dictionary = result["rects"]
+
+	# Forge the import sidecar so Godot knows the new sheet without a manual
+	# reimport.
+	var first_source := String(packed_items[0]["source_path"])
+	for sheet_abs in sheet_paths:
+		var atlas_res_path := _res_path_for(String(sheet_abs), _res_base)
+		if ProjectSettings.localize_path(String(sheet_abs)).begins_with("res://"):
+			_forge_import(String(sheet_abs), atlas_res_path, first_source)
 
 	var wrote := 0
 	for i in packed_items.size():
-		var item: Dictionary = packed_items[i]["item"]
-		var dst: Rect2i = rects[i]
-		dst.position.y += base_y
-		var tres_path := String(item["tres_path"])
-		var tres_uid := _uid_for_path(tres_path)
-		if tres_uid == "":
-			tres_uid = _uid_from_tres_text(tres_path)
-		var tres_text := _make_atlas_tres(tres_uid, tex_uid, atlas_res_path, dst)
-		if _write_text_file(tres_path, tres_text):
-			wrote += 1
+		var item: Dictionary = packed_items[i]
+		var sheet_abs := String(sheet_paths[int(sheet_of[i])])
+		var region: Rect2i = rects[i]
+		for entry in item["entries"]:
+			if _write_slice_tres(entry, sheet_abs, region):
+				wrote += 1
 
-	var msg := "Pack: wrote %s (%dx%d), rewrote %d/%d .tres file(s)." % [out_path, canvas.get_width(), canvas.get_height(), wrote, packed_items.size()]
-	call_deferred("_refresh_after_write", msg, out_dir)
+	var names: Array[String] = []
+	var sizes: Array = result["sizes"]
+	for i in sheet_paths.size():
+		var sz: Vector2i = sizes[i]
+		names.append("%s (%dx%d)" % [String(sheet_paths[i]).get_file(), sz.x, sz.y])
+	var msg := "Pack: wrote %s, rewrote %d/%d .tres file(s)." % [", ".join(names), wrote, entries.size()]
+	# The next scan looks at the folder that holds the slice resources, so
+	# they are found again and the sheet they point at can be a target again.
+	call_deferred("_refresh_after_write", msg, _entries_focus_dir(entries))
 	print(msg)
 
 func _group_for_path(abs_path: String) -> Dictionary:
@@ -1168,32 +1264,206 @@ func _group_for_path(abs_path: String) -> Dictionary:
 			return g
 	return {}
 
-func _shelf_pack(items: Array[Dictionary], max_width: int) -> Dictionary:
-	# Shelf packing: fill a row, wrap to the next one when it does not fit.
-	# The gap keeps a transparent space between neighbours so that linear
+func _shelf_rows(items: Array, max_width: int) -> Array:
+	# Splits the items into rows: a row is filled from left to right until the
+	# next sprite does not fit any more, then the next row starts below it.
+	# The gutter keeps a transparent gap between two sprites so that linear
 	# filtering cannot bleed one sprite into the next.
+	var rows: Array = []
+	var row_items: Array = []
+	var row_rects: Array = []
 	var x := 0
-	var y := 0
-	var shelf_h := 0
-	var used_w := 0
-	var rects: Array = []
-	for entry in items:
-		var item_size: Vector2i = entry["size"]
+	var height := 0
+	for item in items:
+		var item_size: Vector2i = item["size"]
 		var w: int = maxi(item_size.x, 1)
 		var h: int = maxi(item_size.y, 1)
 		if x > 0 and x + w > max_width:
-			y += shelf_h + _gutter
+			rows.append({"items": row_items, "rects": row_rects, "height": height})
+			row_items = []
+			row_rects = []
 			x = 0
-			shelf_h = 0
+			height = 0
 		elif x > 0:
 			x += _gutter
-		rects.append(Rect2i(x, y, w, h))
+		row_items.append(item)
+		row_rects.append(Rect2i(x, 0, w, h))
 		x += w
-		shelf_h = maxi(shelf_h, h)
-		used_w = maxi(used_w, x)
-	var total_h := y + shelf_h
-	# Round to a small margin; keep deterministic.
-	return {"size": Vector2i(maxi(used_w, 1), maxi(total_h, 1)), "rects": rects}
+		height = maxi(height, h)
+	if not row_items.is_empty():
+		rows.append({"items": row_items, "rects": row_rects, "height": height})
+	return rows
+
+func _layout_rows(rows: Array, max_height: int, start_y: int, first_sheet_has_content: bool) -> Array:
+	# Stacks the rows into sheets. One entry per sheet:
+	#   items - the items that land on that sheet
+	#   rects - where they sit on that sheet
+	#   size  - how big that sheet gets
+	#
+	# With a maximum height the rows are split over as many sheets as needed,
+	# so a 1024 x 1024 atlas stays 1024 x 1024 and whatever does not fit goes
+	# into the next sheet.
+	var sheets: Array = []
+	var sheet_items: Array = []
+	var sheet_rects: Array = []
+	var sheet_width := 0
+	var content_top := start_y
+	var y := start_y
+	for row in rows:
+		var row_height: int = row["height"]
+		var fits := max_height <= 0 or (y + row_height) <= max_height
+		if not fits and (not sheet_items.is_empty() or first_sheet_has_content):
+			# This row does not fit: close the sheet and start a new one.
+			sheets.append({"items": sheet_items, "rects": sheet_rects, "size": Vector2i(sheet_width, maxi(0, y - _gutter - content_top))})
+			sheet_items = []
+			sheet_rects = []
+			sheet_width = 0
+			content_top = 0
+			y = 0
+		var row_item_list: Array = row["items"]
+		var row_rect_list: Array = row["rects"]
+		for j in row_item_list.size():
+			var item: Dictionary = row_item_list[j]
+			var r: Rect2i = row_rect_list[j]
+			sheet_rects.append(Rect2i(r.position.x, y + r.position.y, r.size.x, r.size.y))
+			sheet_items.append(item)
+			sheet_width = maxi(sheet_width, r.position.x + r.size.x)
+		y += row_height + _gutter
+	if not sheet_items.is_empty() or first_sheet_has_content:
+		sheets.append({"items": sheet_items, "rects": sheet_rects, "size": Vector2i(sheet_width, maxi(0, y - _gutter - content_top))})
+	return sheets
+
+func _build_pixel_items(entries: Array[Dictionary]) -> Array[Dictionary]:
+	# Turns slices into the pictures that go onto a sheet. Two slices that show
+	# the same part of the same image are the same pixels, so they are copied
+	# once and both .tres files point at that one copy.
+	var items: Array[Dictionary] = []
+	var index: Dictionary = {}
+	for entry in entries:
+		var source_path: String = entry["source_image_path"]
+		var region: Rect2i = entry["region"]
+		var source_abs := _abs_path(source_path).simplify_path()
+		var key := "%s|%d,%d,%d,%d" % [source_abs, region.position.x, region.position.y, region.size.x, region.size.y]
+		if index.has(key):
+			var same: Dictionary = items[int(index[key])]
+			(same["entries"] as Array).append(entry)
+			continue
+		var image := _load_image(source_path)
+		if image == null:
+			_status.text = "Pack: missing source image %s" % source_path
+			return []
+		if not _region_fits(image, region):
+			_status.text = "Pack: region %s outside %s for %s" % [region, source_path, entry["tres_path"]]
+			return []
+		var item := {
+			"item_index": items.size(),
+			"entries": [entry],
+			"source_path": source_path,
+			"source_abs": source_abs,
+			"region": region,
+			"image": image.get_region(region),
+			"size": region.size,
+			"name": String(entry["name"]),
+		}
+		index[key] = items.size()
+		items.append(item)
+	return items
+
+func _write_sheet_set(sheets: Array, base_abs: String, existing: Image = null, source_dir: String = "") -> Dictionary:
+	# Writes the planned sheets and remembers where every item ended up.
+	# Returns {ok, error, sheets, sheet_of, rects, sizes}.
+	var sheet_paths: Array[String] = []
+	var sheet_of: Dictionary = {}
+	var rects: Dictionary = {}
+	var sizes: Array = []
+	for s in sheets.size():
+		var sheet: Dictionary = sheets[s]
+		var sheet_items: Array = sheet["items"]
+		var sheet_rects: Array = sheet["rects"]
+		var abs_path := base_abs if s == 0 else _numbered_sheet_path(base_abs, s)
+		var canvas: Image = existing if (s == 0 and existing != null) else null
+		var needed := Vector2i.ZERO
+		for r in sheet_rects:
+			var rr: Rect2i = r
+			needed.x = maxi(needed.x, rr.end.x)
+			needed.y = maxi(needed.y, rr.end.y)
+		if canvas == null:
+			if sheet_items.is_empty():
+				# Nothing lands on this sheet, so there is nothing to write.
+				sheet_paths.append(abs_path)
+				sizes.append(Vector2i.ZERO)
+				continue
+			var planned: Vector2i = sheet["size"]
+			var size := Vector2i(maxi(maxi(planned.x, needed.x), 1), maxi(maxi(planned.y, needed.y), 1))
+			canvas = Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBA8)
+			canvas.fill(Color(0, 0, 0, 0))
+		else:
+			var old_size := canvas.get_size()
+			var want := Vector2i(maxi(old_size.x, needed.x), maxi(old_size.y, needed.y))
+			if want != old_size:
+				var grown := Image.create_empty(want.x, want.y, false, Image.FORMAT_RGBA8)
+				grown.fill(Color(0, 0, 0, 0))
+				grown.blit_rect(canvas, Rect2i(Vector2i.ZERO, old_size), Vector2i.ZERO)
+				canvas = grown
+		for j in sheet_items.size():
+			var item: Dictionary = sheet_items[j]
+			var dst: Rect2i = sheet_rects[j]
+			var img: Image = item["image"]
+			canvas.blit_rect(img, Rect2i(Vector2i.ZERO, img.get_size()), dst.position)
+			sheet_of[int(item["item_index"])] = s
+			rects[int(item["item_index"])] = dst
+		var out_dir := abs_path.get_base_dir()
+		if not DirAccess.dir_exists_absolute(out_dir):
+			DirAccess.make_dir_recursive_absolute(out_dir)
+		var save_err := canvas.save_webp(abs_path, false, 1.0)
+		if save_err != OK:
+			return {"ok": false, "error": "could not save %s (%s)" % [abs_path, error_string(save_err)]}
+		_mark_written_image(abs_path)
+		_register_generated_sheet(abs_path, source_dir)
+		sheet_paths.append(abs_path)
+		sizes.append(canvas.get_size())
+	if not sheet_paths.is_empty():
+		_focus_sheet = sheet_paths[0]
+	return {"ok": true, "error": "", "sheets": sheet_paths, "sheet_of": sheet_of, "rects": rects, "sizes": sizes}
+
+func _write_slice_tres(entry: Dictionary, sheet_abs: String, region: Rect2i) -> bool:
+	# Points one .tres at a sheet, with the region the slice landed in.
+	var tres_path: String = entry["tres_path"]
+	var tres_uid := _uid_for_path(tres_path)
+	if tres_uid == "":
+		tres_uid = _uid_from_tres_text(tres_path)
+	var atlas_res := _res_path_for(sheet_abs, _res_base)
+	var atlas_uid := _uid_or_empty(atlas_res)
+	if atlas_uid == "":
+		atlas_uid = _uid_or_empty(sheet_abs)
+	var text := _make_atlas_tres(tres_uid, atlas_uid, atlas_res, region)
+	return _write_text_file(tres_path, text)
+
+func _numbered_sheet_path(base_abs: String, sheet_index: int) -> String:
+	# The second, third, ... sheet of a set: Packed.webp becomes Packed_2.webp.
+	# When the first sheet is already numbered (Atlas_2.webp) the counting
+	# simply goes on: Atlas_3.webp, Atlas_4.webp.
+	var dir_path := base_abs.get_base_dir()
+	var file_name := base_abs.get_file()
+	var base := file_name.get_basename()
+	var ext := file_name.get_extension()
+	var number := sheet_index + 1
+	var m := RegEx.create_from_string("^(.*)_(\\d+)$").search(base)
+	if m != null:
+		base = m.get_string(1)
+		number = int(m.get_string(2)) + sheet_index
+	var suffix := "" if ext == "" else "." + ext
+	return dir_path.path_join("%s_%d%s" % [base, number, suffix])
+
+func _free_sheet_path(dir_path: String, base_name: String) -> String:
+	# A file name that is not taken yet, next to the sheet it replaces.
+	var number := 1
+	while number < 1000:
+		var candidate: String = dir_path.path_join("%s.webp" % base_name) if number == 1 else dir_path.path_join("%s_%d.webp" % [base_name, number])
+		if not FileAccess.file_exists(candidate):
+			return candidate
+		number += 1
+	return dir_path.path_join("%s_%d.webp" % [base_name, number])
 
 #endregion
 
@@ -1589,17 +1859,280 @@ func _forge_import(abs_new_image: String, res_new_image: String, parent_image_pa
 	f.close()
 	print("AtlasPacker: forged import %s" % import_path)
 
+#region 🧲 Snap Together
+
+# "I made two atlases, now put them together" in one click.
+#
+# Every sheet that was scanned is merged into a single sheet. The .tres files
+# follow their slice to the new sheet, and the sheets that are left empty are
+# removed, so the folder does not keep a pile of dead sheets.
+
+func _snap_together() -> void:
+	if _entries.is_empty():
+		_status.text = "Snap Together: nothing scanned to merge."
+		return
+	if _groups.is_empty():
+		_status.text = "Snap Together: no sheets found."
+		return
+
+	# The merged sheet gets a name of its own, so it is obvious what it is:
+	# Atlas.webp, next to the sheets it replaces.
+	var first_group: Dictionary = _groups[0]
+	var dest_abs := String(first_group.get("abs_path", "")).simplify_path()
+	if dest_abs == "":
+		_status.text = "Snap Together: the first sheet has no file on disk."
+		return
+	var base_abs := _free_sheet_path(dest_abs.get_base_dir(), "Atlas")
+
+	var items := _build_pixel_items(_entries)
+	if items.is_empty():
+		_status.text = "Snap Together: could not read the source images."
+		return
+
+	var plan := _layout_rows(_shelf_rows(items, _sheet_width), _sheet_height, 0, false)
+	var result := _write_sheet_set(plan, base_abs)
+	if not result["ok"]:
+		_status.text = "Snap Together: %s" % result["error"]
+		return
+	var sheet_paths: Array = result["sheets"]
+	var sheet_of: Dictionary = result["sheet_of"]
+	var rects: Dictionary = result["rects"]
+
+	for sheet_abs in sheet_paths:
+		var atlas_res_path := _res_path_for(String(sheet_abs), _res_base)
+		if ProjectSettings.localize_path(String(sheet_abs)).begins_with("res://"):
+			_forge_import(String(sheet_abs), atlas_res_path, String(items[0]["source_path"]))
+
+	# Point every .tres at the sheet its slice landed in.
+	var wrote := 0
+	for i in items.size():
+		var item: Dictionary = items[i]
+		var sheet_abs := String(sheet_paths[int(sheet_of[i])])
+		var region: Rect2i = rects[i]
+		for entry in item["entries"]:
+			if _write_slice_tres(entry, sheet_abs, region):
+				wrote += 1
+
+	# The sheets that were merged away are dead weight now: nothing points at
+	# them any more. They go, so the folder stays clean.
+	var removed := _remove_unused_sheets(sheet_paths)
+	var kept := _sheets_still_used()
+
+	var names: Array[String] = []
+	var sizes: Array = result["sizes"]
+	for i in sheet_paths.size():
+		var sz: Vector2i = sizes[i]
+		names.append("%s (%dx%d)" % [String(sheet_paths[i]).get_file(), sz.x, sz.y])
+
+	var msg := "Snap Together: merged %d sheet(s) and %d slice(s) into %s. Rewrote %d .tres file(s)." % [_groups.size(), _entries.size(), ", ".join(names), wrote]
+	if not removed.is_empty():
+		msg += " Removed %d sheet(s) that nothing points at any more: %s." % [removed.size(), ", ".join(removed)]
+	if not kept.is_empty():
+		msg += " Kept %d sheet(s) that are still in use: %s." % [kept.size(), ", ".join(kept)]
+	call_deferred("_refresh_after_write", msg, _entries_focus_dir(_entries))
+	print(msg)
+
+func _entries_focus_dir(entries: Array) -> String:
+	# The folder that holds the slice resources. The next scan looks there, so
+	# the resources are found again and the sheet they point at can be used
+	# as a pack target again.
+	if entries.is_empty():
+		return ""
+	return _abs_path(String(entries[0]["tres_path"])).get_base_dir()
+
+func _sheets_still_used() -> Array[String]:
+	# The sheets that are still pointed at after a merge. They are left alone:
+	# they hold slices that this tool did not scan.
+	var used: Array[String] = []
+	for group in _groups:
+		var sheet_abs := String(group.get("abs_path", "")).simplify_path()
+		if sheet_abs == "":
+			continue
+		if _sheet_used_by_others(sheet_abs):
+			used.append(sheet_abs.get_file())
+	return used
+
+func _clean_unused_sheets() -> void:
+	# The same clean up as after a merge, but on demand: every sheet that
+	# nothing points at any more is removed.
+	if _groups.is_empty():
+		_status.text = "Clean Up: nothing scanned."
+		return
+	var removed := _remove_unused_sheets([])
+	if removed.is_empty():
+		_status.text = "Clean Up: every sheet is still in use."
+		return
+	var msg := "Clean Up: removed %d unused sheet(s): %s." % [removed.size(), ", ".join(removed)]
+	call_deferred("_refresh_after_write", msg, "")
+	print(msg)
+
+func _sheet_used_by_others(sheet_abs: String, exclude: Array = []) -> bool:
+	# True when a .tres that is not rewritten still points at this sheet.
+	for path in _candidate_tres_paths(sheet_abs):
+		if exclude.has(path):
+			continue
+		var text := _get_tres_text(path)
+		if text == "":
+			continue
+		if _text_points_at(text, sheet_abs):
+			return true
+	return false
+
+func _text_points_at(text: String, sheet_abs: String) -> bool:
+	# Does this .tres point at that sheet?
+	var res_path := _res_path_for(sheet_abs, _res_base)
+	if res_path != "" and text.contains(res_path):
+		return true
+	if text.contains(sheet_abs):
+		return true
+	# A bare file name only counts when it is used as a resource path.
+	return text.contains('path="%s"' % sheet_abs.get_file())
+
+func _candidate_tres_paths(sheet_abs: String) -> Array[String]:
+	# Every .tres that could point at this sheet: the ones found by the last
+	# scan and the ones that sit next to the sheet itself.
+	var out: Array[String] = []
+	var seen: Dictionary = {}
+	for path in _scanned_tres_paths:
+		if not seen.has(path):
+			seen[path] = true
+			out.append(path)
+	var dir_path := sheet_abs.get_base_dir()
+	if dir_path != "":
+		for path in _list_tres_cached(dir_path):
+			if not seen.has(path):
+				seen[path] = true
+				out.append(path)
+	return out
+
+func _list_tres_cached(dir_path: String) -> Array[String]:
+	# The .tres files of a folder, looked up once and remembered.
+	var key := dir_path.simplify_path()
+	if _tres_cache.has(key):
+		var cached: Array = _tres_cache[key]
+		return cached
+	var found := _list_tres_files(dir_path)
+	_tres_cache[key] = found
+	return found
+
+func _remove_unused_sheets(keep_sheets: Array) -> Array[String]:
+	# Removes the sheets that nothing points at any more. A sheet that is still
+	# used, or that lives outside the folder that was scanned, is kept.
+	var removed: Array[String] = []
+	var root := _root_input.text.strip_edges()
+	for group in _groups:
+		var sheet_abs := String(group.get("abs_path", "")).simplify_path()
+		if sheet_abs == "" or keep_sheets.has(sheet_abs):
+			continue
+		if root != "" and not _is_under_root(sheet_abs, root):
+			continue
+		if _sheet_used_by_others(sheet_abs):
+			continue
+		var err := DirAccess.remove_absolute(sheet_abs)
+		if err != OK:
+			continue
+		removed.append(sheet_abs.get_file())
+		# The import sidecar goes with it, or Godot complains about a file that
+		# is not there any more.
+		var import_path := sheet_abs + ".import"
+		if FileAccess.file_exists(import_path):
+			DirAccess.remove_absolute(import_path)
+		_generated_sheets.erase(sheet_abs)
+		_forget_in_registry(sheet_abs.get_base_dir(), sheet_abs.get_file())
+	return removed
+
+#endregion
+
 #region 🧾 Generated-sheet registry
 
 # A sheet this tool produced must never be packed into the next sheet: the
 # sprites of the old sheet would be copied over and over, one extra copy per
-# run. The registry is a small sidecar in the folder, so the rule also holds
-# for sheets that were packed in an earlier session.
+# run. The list of sheets lives in the app's own data folder, so the rule also
+# holds for sheets that were packed in an earlier session, and a project
+# folder stays free of sidecar files.
 
 func _is_generated_sheet(abs_path: String) -> bool:
 	if _generated_sheets.has(abs_path):
 		return true
 	return _registry_lists(abs_path)
+
+func _merge_into_registry(dir_path: String, file_names: Array) -> void:
+	# The list of sheets this tool produced. It lives in the app's own data
+	# folder, so a project folder stays clean: no sidecar file in it.
+	var registry := _read_json(USER_PACK_REGISTRY)
+	if registry.is_empty():
+		registry = {"version": 2, "folders": {}}
+	var folders: Dictionary = registry.get("folders", {})
+	var key := dir_path.simplify_path()
+	var sheets: Array = folders.get(key, [])
+	var changed := false
+	for file_name in file_names:
+		var name := String(file_name)
+		if not sheets.has(name):
+			sheets.append(name)
+			changed = true
+	if not changed and folders.has(key):
+		return
+	sheets.sort()
+	folders[key] = sheets
+	registry["folders"] = folders
+	registry["version"] = 2
+	_write_json(USER_PACK_REGISTRY, registry)
+
+func _forget_in_registry(dir_path: String, file_name: String) -> void:
+	# A sheet that was removed does not have to be remembered any more.
+	var registry := _read_json(USER_PACK_REGISTRY)
+	if registry.is_empty():
+		return
+	var folders: Dictionary = registry.get("folders", {})
+	var key := dir_path.simplify_path()
+	if not folders.has(key):
+		return
+	var sheets: Array = folders[key]
+	if not sheets.has(file_name):
+		return
+	sheets.erase(file_name)
+	folders[key] = sheets
+	registry["folders"] = folders
+	_write_json(USER_PACK_REGISTRY, registry)
+
+func _migrate_legacy_registries(root: String) -> int:
+	# The old registry was a ".atlas_packer.json" in the folder it described.
+	# It existed only for this tool and every user had to delete it by hand.
+	# Its contents move into the app data and the file is removed.
+	var removed := 0
+	var abs_root := _abs_path(root).simplify_path()
+	if abs_root == "" or not DirAccess.dir_exists_absolute(abs_root):
+		return 0
+	var found: Array[String] = []
+	_find_legacy_registries(abs_root, found)
+	for path in found:
+		var data := _read_json(path)
+		var sheets: Array = data.get("sheets", [])
+		if not sheets.is_empty():
+			_merge_into_registry(path.get_base_dir(), sheets)
+		if DirAccess.remove_absolute(path) == OK:
+			removed += 1
+		else:
+			push_warning("AtlasPacker: could not remove %s" % path)
+	return removed
+
+func _find_legacy_registries(path: String, out: Array[String]) -> void:
+	# The sidecar is a hidden file and hidden files are not listed, so it is
+	# looked up by name in every folder that is walked.
+	var sidecar := path.path_join(LEGACY_PACK_REGISTRY_NAME)
+	if FileAccess.file_exists(sidecar):
+		out.append(sidecar)
+	var dir := DirAccess.open(path)
+	if dir == null:
+		return
+	dir.list_dir_begin()
+	var entry_name := dir.get_next()
+	while entry_name != "":
+		if dir.current_is_dir() and not entry_name.begins_with("."):
+			_find_legacy_registries(path.path_join(entry_name), out)
+		entry_name = dir.get_next()
+	dir.list_dir_end()
 
 func _register_generated_sheet(abs_path: String, source_dir: String) -> void:
 	_generated_sheets[abs_path] = true
@@ -1610,24 +2143,18 @@ func _register_generated_sheet(abs_path: String, source_dir: String) -> void:
 		_add_to_registry(source_dir, abs_path.get_file())
 
 func _add_to_registry(dir_path: String, file_name: String) -> void:
-	var registry_path := dir_path.path_join(PACK_REGISTRY_NAME)
-	var registry := _read_json(registry_path)
-	if registry.is_empty():
-		registry = {"version": 1, "sheets": []}
-	var sheets: Array = registry.get("sheets", [])
-	if not sheets.has(file_name):
-		sheets.append(file_name)
-		sheets.sort()
-	registry["sheets"] = sheets
-	_write_json(registry_path, registry)
+	_merge_into_registry(dir_path, [file_name])
 
 func _registry_lists(abs_path: String) -> bool:
-	var registry := _read_json(abs_path.get_base_dir().path_join(PACK_REGISTRY_NAME))
+	var registry := _read_json(USER_PACK_REGISTRY)
 	if registry.is_empty():
 		return false
-	var sheets: Array = registry.get("sheets", [])
+	var folders: Dictionary = registry.get("folders", {})
+	var key := abs_path.get_base_dir().simplify_path()
+	if not folders.has(key):
+		return false
+	var sheets: Array = folders[key]
 	return sheets.has(abs_path.get_file())
-
 func _read_json(path: String) -> Dictionary:
 	var text := _read_text(path)
 	if text == "":
@@ -1683,5 +2210,89 @@ func _focus_dir(dir_path: String) -> String:
 	var localized := ProjectSettings.localize_path(abs_dir)
 	_root_input.text = localized if localized.begins_with("res://") else abs_dir
 	return _root_input.text
+
+#endregion
+
+#region 🖱️ Drag, drop and shortcuts
+
+func _can_drop_data(_at_position: Vector2, data: Variant) -> bool:
+	# Files that are dropped on the window: images are packed, folders and
+	# .tres files are scanned.
+	if not data is Dictionary:
+		return false
+	var files: PackedStringArray = (data as Dictionary).get("files", PackedStringArray())
+	for file in files:
+		var path := String(file)
+		if DirAccess.dir_exists_absolute(path):
+			return true
+		var ext := path.get_extension().to_lower()
+		if ext in ["png", "webp", "jpg", "jpeg", "bmp", "tres"]:
+			return true
+	return false
+
+
+func _forward_drag_data(_at_position: Vector2) -> Variant:
+	# Files dragged in from the desktop bring their own data, so there is
+	# nothing to drag here.
+	return {}
+func _drop_data(_at_position: Vector2, data: Variant) -> void:
+	if not data is Dictionary:
+		return
+	var files: PackedStringArray = (data as Dictionary).get("files", PackedStringArray())
+	var images: Array[String] = []
+	for file in files:
+		var path := String(file)
+		if DirAccess.dir_exists_absolute(path):
+			# A folder: scan it.
+			_root_input.text = path
+			_scan()
+			return
+		var ext := path.get_extension().to_lower()
+		if ext == "tres":
+			# A .tres: scan the folder it lives in.
+			_root_input.text = path.get_base_dir()
+			_scan()
+			return
+		if ext in ["png", "webp", "jpg", "jpeg", "bmp"]:
+			images.append(path)
+	if images.is_empty():
+		return
+	_ask_pack_images_output(images)
+
+func _ask_pack_images_output(files: Array[String]) -> void:
+	# Remember the files and ask where the sheet should be saved.
+	_pack_folder_files = files
+	var default_dir := _abs_path(files[0]).get_base_dir()
+	var default_path := default_dir.path_join(PACK_FILE_NAME)
+	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
+		DisplayServer.file_dialog_show("Save Packed Atlas", default_dir, PACK_FILE_NAME, false, DisplayServer.FILE_DIALOG_MODE_SAVE_FILE, PackedStringArray(["*.webp ; WebP Image"]), _on_native_pack_file_selected)
+		return
+	_pack_dialog.current_path = default_path
+	_pack_dialog.popup_centered()
+
+func _unhandled_key_input(event: InputEvent) -> void:
+	# Shortcuts for the things that are done most often.
+	if not (event is InputEventKey):
+		return
+	var key := event as InputEventKey
+	if not key.pressed or key.echo:
+		return
+	if key.ctrl_pressed or key.meta_pressed:
+		match key.keycode:
+			KEY_A:
+				_select_all()
+				accept_event()
+			KEY_D:
+				_clear_selection()
+				accept_event()
+			KEY_S:
+				_snap_together()
+				accept_event()
+			KEY_P:
+				_on_pack_pressed()
+				accept_event()
+	elif key.keycode == KEY_ESCAPE:
+		_clear_selection()
+		accept_event()
 
 #endregion

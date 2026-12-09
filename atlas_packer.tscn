@@ -1,8 +1,56 @@
-[gd_scene format=3]
+[gd_scene format=3 uid="uid://tbl83bbq6hxu"]
 
 [ext_resource type="Script" uid="uid://dgrqirdksu4hl" path="res://atlas_packer.gd" id="1_script"]
 
-[node name="AtlasPacker" type="Control"]
+[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_toolbar"]
+content_margin_left = 8.0
+content_margin_top = 6.0
+content_margin_right = 8.0
+content_margin_bottom = 6.0
+bg_color = Color(0.133333, 0.145098, 0.168627, 1)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.258824, 0.286275, 0.337255, 1)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
+
+[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_canvas"]
+content_margin_left = 4.0
+content_margin_top = 4.0
+content_margin_right = 4.0
+content_margin_bottom = 4.0
+bg_color = Color(0.0980392, 0.109804, 0.129412, 1)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.286275, 0.32549, 0.384314, 1)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
+
+[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_status"]
+content_margin_left = 4.0
+content_margin_top = 4.0
+content_margin_right = 4.0
+content_margin_bottom = 4.0
+bg_color = Color(0.117647, 0.129412, 0.152941, 1)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.258824, 0.286275, 0.337255, 1)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
+
+[node name="AtlasPacker" type="Control" unique_id=1421974566]
 layout_mode = 3
 anchors_preset = 15
 anchor_right = 1.0
@@ -11,7 +59,7 @@ grow_horizontal = 2
 grow_vertical = 2
 script = ExtResource("1_script")
 
-[node name="Background" type="ColorRect" parent="."]
+[node name="Background" type="ColorRect" parent="." unique_id=154328711]
 layout_mode = 1
 anchors_preset = 15
 anchor_right = 1.0
@@ -21,7 +69,7 @@ grow_vertical = 2
 mouse_filter = 2
 color = Color(0.0784314, 0.0862745, 0.101961, 1)
 
-[node name="Main" type="VBoxContainer" parent="."]
+[node name="Main" type="VBoxContainer" parent="." unique_id=1034584538]
 layout_mode = 1
 anchors_preset = 15
 anchor_right = 1.0
@@ -34,113 +82,140 @@ grow_horizontal = 2
 grow_vertical = 2
 theme_override_constants/separation = 6
 
-[node name="TopBar" type="HBoxContainer" parent="Main"]
+[node name="TopPanel" type="PanelContainer" parent="Main" unique_id=36895825]
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleBoxFlat_toolbar")
+
+[node name="TopBar" type="HBoxContainer" parent="Main/TopPanel" unique_id=1178353496]
 layout_mode = 2
 theme_override_constants/separation = 6
 
-[node name="RootLabel" type="Label" parent="Main/TopBar"]
+[node name="RootLabel" type="Label" parent="Main/TopPanel/TopBar" unique_id=1135824466]
 layout_mode = 2
 text = "Root"
 
-[node name="RootInput" type="LineEdit" parent="Main/TopBar"]
+[node name="RootInput" type="LineEdit" parent="Main/TopPanel/TopBar" unique_id=432700038]
 unique_name_in_owner = true
 layout_mode = 2
 size_flags_horizontal = 3
 tooltip_text = "Folder to scan for AtlasTexture .tres files (res:// path or absolute folder)."
 placeholder_text = "res://folder   or   /absolute/path/to/project"
 
-[node name="Browse" type="Button" parent="Main/TopBar"]
+[node name="Browse" type="Button" parent="Main/TopPanel/TopBar" unique_id=969041083]
 unique_name_in_owner = true
 layout_mode = 2
 tooltip_text = "Choose the root folder to scan."
 text = "Browse..."
 
-[node name="Scan" type="Button" parent="Main/TopBar"]
+[node name="Scan" type="Button" parent="Main/TopPanel/TopBar" unique_id=606589086]
 unique_name_in_owner = true
 layout_mode = 2
 tooltip_text = "Scan the root folder for AtlasTexture .tres files and show their slices."
 text = "Scan"
 
-[node name="Fit" type="Button" parent="Main/TopBar"]
+[node name="Fit" type="Button" parent="Main/TopPanel/TopBar" unique_id=2098019674]
 unique_name_in_owner = true
 layout_mode = 2
 tooltip_text = "Fit the atlas view to the canvas."
 text = "Fit"
 
-[node name="Unpack" type="Button" parent="Main/TopBar"]
-unique_name_in_owner = true
+[node name="TopSpacer" type="Control" parent="Main/TopPanel/TopBar" unique_id=1966805658]
 layout_mode = 2
-tooltip_text = "Export selected slices as separate images and rewrite their .tres files to point at those images."
-text = "Unpack"
+size_flags_horizontal = 3
+mouse_filter = 2
 
-[node name="Pack" type="Button" parent="Main/TopBar"]
-unique_name_in_owner = true
-layout_mode = 2
-tooltip_text = "Pack selected slices into one atlas image and update their .tres files to point at it."
-text = "Pack..."
-
-[node name="PackFolder" type="Button" parent="Main/TopBar"]
-unique_name_in_owner = true
-layout_mode = 2
-tooltip_text = "Pick image files, then save a packed atlas/sheet. Output also depends on Output mode."
-text = "Pack Images..."
-
-[node name="SelectAll" type="Button" parent="Main/TopBar"]
+[node name="SelectAll" type="Button" parent="Main/TopPanel/TopBar" unique_id=512671325]
 unique_name_in_owner = true
 layout_mode = 2
 tooltip_text = "Select all visible slices."
 text = "Select All"
 
-[node name="Clear" type="Button" parent="Main/TopBar"]
+[node name="Clear" type="Button" parent="Main/TopPanel/TopBar" unique_id=928550650]
 unique_name_in_owner = true
 layout_mode = 2
 tooltip_text = "Clear slice selection and pack target."
 text = "Clear"
 
-[node name="PixelArt" type="CheckBox" parent="Main/TopBar"]
+[node name="PixelArt" type="CheckBox" parent="Main/TopPanel/TopBar" unique_id=980716228]
 unique_name_in_owner = true
 layout_mode = 2
 tooltip_text = "Preview with nearest-neighbor filtering and pixel snapping."
 text = "Pixel Art"
 
-[node name="OptionsBar" type="HBoxContainer" parent="Main"]
+[node name="ActionsPanel" type="PanelContainer" parent="Main" unique_id=6020524]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_styles/panel = SubResource("StyleBoxFlat_toolbar")
 
-[node name="OutputLabel" type="Label" parent="Main/OptionsBar"]
+[node name="ActionsBar" type="HFlowContainer" parent="Main/ActionsPanel" unique_id=1613181508]
+layout_mode = 2
+theme_override_constants/h_separation = 6
+theme_override_constants/v_separation = 6
+
+[node name="Unpack" type="Button" parent="Main/ActionsPanel/ActionsBar" unique_id=507684105]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Export selected slices as separate images and rewrite their .tres files to point at those images."
+text = "Unpack"
+
+[node name="Pack" type="Button" parent="Main/ActionsPanel/ActionsBar" unique_id=110469567]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Pack selected slices into one atlas image and update their .tres files to point at it."
+text = "Pack..."
+
+[node name="PackFolder" type="Button" parent="Main/ActionsPanel/ActionsBar" unique_id=1850853898]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Pick image files, then save a packed atlas/sheet. Output also depends on Output mode."
+text = "Pack Images..."
+
+[node name="SnapTogether" type="Button" parent="Main/ActionsPanel/ActionsBar" unique_id=1616489419]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Merge every sheet that was scanned into one sheet. The .tres files follow their slice, and the sheets that nothing points at any more are removed."
+text = "Snap Together"
+
+[node name="CleanUnused" type="Button" parent="Main/ActionsPanel/ActionsBar" unique_id=1275326565]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Remove the sheets that nothing points at any more."
+text = "Clean Up"
+
+[node name="OutputLabel" type="Label" parent="Main/ActionsPanel/ActionsBar" unique_id=45750940]
 layout_mode = 2
 text = "Output"
 
-[node name="OutputMode" type="OptionButton" parent="Main/OptionsBar"]
+[node name="OutputMode" type="OptionButton" parent="Main/ActionsPanel/ActionsBar" unique_id=759382604]
 unique_name_in_owner = true
 layout_mode = 2
 tooltip_text = "What Pack Images writes"
-item_count = 4
 selected = 0
-popup/item_0 = "Atlas + .tres per tile"
-popup/item_1 = "Atlas + one SpriteFrames"
-popup/item_2 = "Atlas only"
-popup/item_3 = "Separate images"
+item_count = 4
+popup/item_0/id = 0
+popup/item_1/id = 1
+popup/item_2/id = 2
+popup/item_3/id = 3
 
-[node name="GapLabel" type="Label" parent="Main/OptionsBar"]
+[node name="GapLabel" type="Label" parent="Main/ActionsPanel/ActionsBar" unique_id=1403719205]
 layout_mode = 2
 text = "Gap"
 
-[node name="Gutter" type="SpinBox" parent="Main/OptionsBar"]
+[node name="Gutter" type="SpinBox" parent="Main/ActionsPanel/ActionsBar" unique_id=1036933234]
 unique_name_in_owner = true
+custom_minimum_size = Vector2(64, 0)
 layout_mode = 2
 tooltip_text = "Transparent gap between sprites in the sheet. Applies to the next pack."
-min_value = 0.0
 max_value = 64.0
 value = 2.0
 suffix = " px"
 
-[node name="WidthLabel" type="Label" parent="Main/OptionsBar"]
+[node name="WidthLabel" type="Label" parent="Main/ActionsPanel/ActionsBar" unique_id=478727524]
 layout_mode = 2
-text = "Sheet width"
+text = "Width"
 
-[node name="SheetWidth" type="SpinBox" parent="Main/OptionsBar"]
+[node name="SheetWidth" type="SpinBox" parent="Main/ActionsPanel/ActionsBar" unique_id=243641106]
 unique_name_in_owner = true
+custom_minimum_size = Vector2(100, 0)
 layout_mode = 2
 tooltip_text = "Maximum width of the sheet in pixels. Applies to the next pack."
 min_value = 64.0
@@ -148,37 +223,73 @@ max_value = 8192.0
 value = 1024.0
 suffix = " px"
 
-[node name="Canvas" type="Control" parent="Main"]
+[node name="HeightLabel" type="Label" parent="Main/ActionsPanel/ActionsBar" unique_id=412450110]
+layout_mode = 2
+text = "Height"
+
+[node name="SheetHeight" type="SpinBox" parent="Main/ActionsPanel/ActionsBar" unique_id=1298235768]
 unique_name_in_owner = true
+custom_minimum_size = Vector2(100, 0)
+layout_mode = 2
+tooltip_text = "Maximum height of the sheet in pixels. 0 = the sheet grows downwards. What does not fit goes into the next sheet."
+max_value = 8192.0
+suffix = " px"
+
+[node name="SizeLabel" type="Label" parent="Main/ActionsPanel/ActionsBar" unique_id=1190417242]
+layout_mode = 2
+text = "Size"
+
+[node name="SizePreset" type="OptionButton" parent="Main/ActionsPanel/ActionsBar" unique_id=1412782588]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Common sheet sizes. Picking one sets width and height."
+selected = 1
+item_count = 6
+popup/item_0/id = 0
+popup/item_1/id = 1
+popup/item_2/id = 2
+popup/item_3/id = 3
+popup/item_4/id = 4
+popup/item_5/id = 5
+
+[node name="CanvasPanel" type="PanelContainer" parent="Main" unique_id=1535998329]
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_styles/panel = SubResource("StyleBoxFlat_canvas")
+
+[node name="Canvas" type="Control" parent="Main/CanvasPanel" unique_id=1301503121]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 380)
 clip_contents = true
 layout_mode = 2
 size_flags_vertical = 3
-custom_minimum_size = Vector2(0, 380)
 
-[node name="Status" type="TextEdit" parent="Main"]
+[node name="StatusPanel" type="PanelContainer" parent="Main" unique_id=463287954]
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleBoxFlat_status")
+
+[node name="Status" type="TextEdit" parent="Main/StatusPanel" unique_id=1531639722]
 unique_name_in_owner = true
 custom_minimum_size = Vector2(0, 96)
 layout_mode = 2
 editable = false
-scroll_following = true
 
-[node name="PackDialog" type="FileDialog" parent="."]
+[node name="PackDialog" type="FileDialog" parent="." unique_id=233659937]
 unique_name_in_owner = true
-title = "Pack Selected Atlas"
+title = "Open a Directory"
 file_mode = 2
 access = 2
 filters = PackedStringArray("*.webp ; WebP Image")
-current_path = "res://Packed.webp"
 
-[node name="BrowseDialog" type="FileDialog" parent="."]
+[node name="BrowseDialog" type="FileDialog" parent="." unique_id=282307848]
 unique_name_in_owner = true
-title = "Open a Directory"
+title = "Open a File or Directory"
 file_mode = 3
 access = 2
 
-[node name="PackImagesDialog" type="FileDialog" parent="."]
+[node name="PackImagesDialog" type="FileDialog" parent="." unique_id=1317435046]
 unique_name_in_owner = true
-title = "Pack Images"
+title = "Open File(s)"
 file_mode = 1
 access = 2
 filters = PackedStringArray("*.png,*.webp,*.jpg,*.jpeg,*.bmp ; Images")

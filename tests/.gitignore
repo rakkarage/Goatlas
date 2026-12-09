@@ -1,0 +1,2 @@
+# The test fixtures are wiped before and after every run.
+tmp/
