@@ -78,6 +78,17 @@ unique_name_in_owner = true
 layout_mode = 2
 text = "Pack Images..."
 
+[node name="OutputMode" type="OptionButton" parent="Main/TopBar"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "What Pack Images writes"
+item_count = 4
+selected = 0
+popup/item_0 = "Atlas + .tres per tile"
+popup/item_1 = "Atlas + one SpriteFrames"
+popup/item_2 = "Atlas only"
+popup/item_3 = "Separate images"
+
 [node name="SelectAll" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2

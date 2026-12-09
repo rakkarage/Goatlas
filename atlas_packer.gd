@@ -25,6 +25,18 @@ const CHECKER_SIZE := 8
 const PACK_MAX_WIDTH := 1024
 const PACK_GUTTER := 2 # transparent gap between sprites (stops texture bleeding)
 
+# What Pack Images writes. One button, several shapes of output:
+#   - an atlas plus one AtlasTexture .tres per image (named, but one file each)
+#   - an atlas plus a single SpriteFrames .tres holding every slice
+#   - the atlas image on its own
+#   - every image separated into its own file, no atlas at all
+enum OutputMode {
+	SLICES_PER_TILE,
+	SPRITE_FRAMES,
+	ATLAS_ONLY,
+	SEPARATE_IMAGES,
+}
+
 # debug
 const VERBOSE := false # true -> spam per-file resolution debug output
 
@@ -73,6 +85,7 @@ var _checker_tex: Texture2D = null
 
 # pack-images flow
 var _pack_folder_files: Array[String] = []
+var _output_mode: int = OutputMode.SLICES_PER_TILE
 
 # written this session: the editor cache is stale for these
 var _written_tres: Dictionary = {} # tres_path -> written text
@@ -104,6 +117,7 @@ func _ready() -> void:
 	%PackFolder.pressed.connect(_on_pack_folder_pressed)
 	%Clear.pressed.connect(_clear_selection)
 	%SelectAll.pressed.connect(_select_all)
+	%OutputMode.item_selected.connect(_on_output_mode_selected)
 	_dir_dialog.dir_selected.connect(_on_dir_selected)
 	_pack_folder_dialog.files_selected.connect(_on_pack_folder_files_selected)
 	_pack_folder_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
@@ -619,6 +633,16 @@ func _entries_at(view_pos: Vector2) -> Array[int]:
 
 #region 🔖 Selection
 
+func _on_output_mode_selected(index: int) -> void:
+	_output_mode = index
+	_status.text = "Pack Images will write: %s" % _output_mode_label()
+
+func _output_mode_label() -> String:
+	var button := %OutputMode as OptionButton
+	if button == null or _output_mode < 0 or _output_mode >= button.item_count:
+		return "?"
+	return button.get_item_text(_output_mode)
+
 func _select_all() -> void:
 	# Handy for the in-project flow: repoint every slice of a folder at a new
 	# atlas without clicking 100 slices one by one.
@@ -828,6 +852,14 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 			"size": image.get_size(),
 		})
 
+	if _output_mode == OutputMode.SEPARATE_IMAGES:
+		# Separation mode: no atlas at all, every image on its own.
+		var written := _write_separate_images(packed_items, dest_dir)
+		var sep_msg := "Pack Images: wrote %d separate image(s) to %s. No atlas, no slice resources." % [written, dest_dir]
+		call_deferred("_refresh_after_write", sep_msg, dest_dir)
+		print(sep_msg)
+		return
+
 	# --- 4. build and save the sheet --------------------------------------
 	var placement := _shelf_pack(packed_items, PACK_MAX_WIDTH)
 	var sheet_size: Vector2i = placement["size"]
@@ -858,31 +890,46 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 	if tex_uid == "":
 		tex_uid = _uid_or_empty(abs_out)
 
-	# --- 5. one AtlasTexture .tres per packed image, in the bundle --------
+	# --- 5. the slice resources -----------------------------------------
 	var wrote := 0
 	var skipped := 0
 	var skipped_atlases: Array[String] = []
 	var used_names: Dictionary = {}
-	for i in packed_items.size():
-		var item: Dictionary = packed_items[i]
-		var dst: Rect2i = rects[i]
-		var source_abs := String(item["source_path"]).simplify_path()
-		var tres_path := dest_dir.path_join("%s.tres" % _unique_tres_name(String(item["name"]), used_names))
-		var conflict := _tres_conflict_reason(tres_path, source_abs, abs_out, dest_base)
-		if conflict != "":
-			skipped += 1
-			if not skipped_atlases.has(conflict):
-				skipped_atlases.append(conflict)
-			continue
-		var tres_res_path := _res_path_for(tres_path, dest_base)
-		var tres_uid := _uid_for_path(tres_res_path)
-		if tres_uid == "":
-			tres_uid = _uid_from_tres_text(tres_path)
-		var tres_text := _make_atlas_tres(tres_uid, tex_uid, atlas_res_path, dst)
-		if _write_text_file(tres_path, tres_text):
-			wrote += 1
+	match _output_mode:
+		OutputMode.ATLAS_ONLY:
+			pass # the atlas image is the whole output
+		OutputMode.SPRITE_FRAMES:
+			# One file that holds every slice as a frame.
+			wrote = _write_sprite_frames(packed_items, rects, abs_out, atlas_res_path, tex_uid, dest_dir, dest_base)
+		_:
+			# One AtlasTexture .tres per image, next to the atlas.
+			for i in packed_items.size():
+				var item: Dictionary = packed_items[i]
+				var dst: Rect2i = rects[i]
+				var source_abs := String(item["source_path"]).simplify_path()
+				var tres_path := dest_dir.path_join("%s.tres" % _unique_name(String(item["name"]), used_names))
+				var conflict := _tres_conflict_reason(tres_path, source_abs, abs_out, dest_base)
+				if conflict != "":
+					skipped += 1
+					if not skipped_atlases.has(conflict):
+						skipped_atlases.append(conflict)
+					continue
+				var tres_res_path := _res_path_for(tres_path, dest_base)
+				var tres_uid := _uid_for_path(tres_res_path)
+				if tres_uid == "":
+					tres_uid = _uid_from_tres_text(tres_path)
+				var tres_text := _make_atlas_tres(tres_uid, tex_uid, atlas_res_path, dst)
+				if _write_text_file(tres_path, tres_text):
+					wrote += 1
 
-	var msg := "Pack Images: packed %d image(s) -> %s (%dx%d), wrote %d .tres file(s) in %s." % [packed_items.size(), out_path, sheet_size.x, sheet_size.y, wrote, dest_dir]
+	var msg := ""
+	match _output_mode:
+		OutputMode.ATLAS_ONLY:
+			msg = "Pack Images: packed %d image(s) -> %s (%dx%d). No slice resources." % [packed_items.size(), out_path, sheet_size.x, sheet_size.y]
+		OutputMode.SPRITE_FRAMES:
+			msg = "Pack Images: packed %d image(s) -> %s (%dx%d), wrote %d frame(s) into one SpriteFrames file." % [packed_items.size(), out_path, sheet_size.x, sheet_size.y, wrote]
+		_:
+			msg = "Pack Images: packed %d image(s) -> %s (%dx%d), wrote %d .tres file(s) in %s." % [packed_items.size(), out_path, sheet_size.x, sheet_size.y, wrote, dest_dir]
 	if skipped_sheets > 0:
 		msg += " Skipped %d sheet(s) this tool had packed before (packing them again would copy the sprites into the new sheet)." % skipped_sheets
 	if skipped > 0:
@@ -891,7 +938,7 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 	call_deferred("_refresh_after_write", msg, out_dir)
 	print(msg)
 
-func _unique_tres_name(base_name: String, used: Dictionary) -> String:
+func _unique_name(base_name: String, used: Dictionary) -> String:
 	# Two images from different folders can share a name. The .tres files all
 	# live in one folder now, so one of them needs a suffix.
 	var name := base_name
@@ -901,6 +948,64 @@ func _unique_tres_name(base_name: String, used: Dictionary) -> String:
 		n += 1
 	used[name] = true
 	return name
+
+func _write_separate_images(items: Array[Dictionary], dest_dir: String) -> int:
+	# Separation mode: every image on its own, no atlas and no slice
+	# resources. Useful to normalise a folder of loose images into one
+	# format without combining them.
+	if not DirAccess.dir_exists_absolute(dest_dir):
+		DirAccess.make_dir_recursive_absolute(dest_dir)
+	var used_names: Dictionary = {}
+	var wrote := 0
+	for item in items:
+		var img: Image = item["image"]
+		var out_path := dest_dir.path_join("%s.webp" % _unique_name(String(item["name"]), used_names))
+		if img.save_webp(out_path, false, 1.0) != OK:
+			continue
+		_mark_written_image(out_path)
+		wrote += 1
+	return wrote
+
+func _write_sprite_frames(items: Array[Dictionary], rects: Array, sheet_abs: String, sheet_res_path: String, sheet_uid: String, dest_dir: String, dest_base: String) -> int:
+	# One SpriteFrames file that holds every slice as a frame. The sheet is
+	# referenced once; Godot stores a frame that is a region of a texture as
+	# an AtlasTexture, so the regions live inline in this one file.
+	var frames: Array[Dictionary] = []
+	for i in items.size():
+		frames.append({"name": String(items[i]["name"]), "rect": rects[i]})
+	var tres_path := dest_dir.path_join("%s.tres" % sheet_abs.get_file().get_basename())
+	var tres_res_path := _res_path_for(tres_path, dest_base)
+	var tres_uid := _uid_for_path(tres_res_path)
+	if tres_uid == "":
+		tres_uid = _uid_from_tres_text(tres_path)
+	var text := _make_sprite_frames_tres(tres_uid, sheet_res_path, sheet_uid, frames)
+	if _write_text_file(tres_path, text):
+		return 1
+	return 0
+
+func _make_sprite_frames_tres(tres_uid: String, sheet_res_path: String, sheet_uid: String, frames: Array[Dictionary]) -> String:
+	var parts: Array[String] = []
+	parts.append('[gd_resource type="SpriteFrames" load_steps=%d format=3' % (frames.size() + 2))
+	if tres_uid != "":
+		parts.append(' uid="%s"' % tres_uid)
+	parts.append("]\n\n")
+	parts.append('[ext_resource type="Texture2D"')
+	if sheet_uid != "":
+		parts.append(' uid="%s"' % sheet_uid)
+	parts.append(' path="%s" id="1_sheet"]\n\n' % sheet_res_path)
+	var frame_refs: Array[String] = []
+	for i in frames.size():
+		var frame: Dictionary = frames[i]
+		var sub_id := "AtlasTexture_%d" % i
+		var r: Rect2i = frame["rect"]
+		parts.append('[sub_resource type="AtlasTexture" id="%s"]\n' % sub_id)
+		parts.append('resource_name = "%s"\n' % String(frame["name"]))
+		parts.append('atlas = ExtResource("1_sheet")\n')
+		parts.append('region = Rect2(%d, %d, %d, %d)\n\n' % [r.position.x, r.position.y, r.size.x, r.size.y])
+		frame_refs.append('{\n"duration": 1.0,\n"texture": SubResource("%s")\n}' % sub_id)
+	parts.append("[resource]\n")
+	parts.append('animations = [{\n"frames": [%s],\n"loop": true,\n"name": &"default",\n"speed": 5.0\n}]\n' % ",\n".join(frame_refs))
+	return "".join(parts)
 
 func _tres_conflict_reason(tres_path: String, source_abs: String, sheet_abs: String, pack_base: String) -> String:
 	# "" when the .tres may be rewritten, otherwise the reason it was left
@@ -1415,8 +1520,9 @@ func _write_text_file(path: String, text: String) -> bool:
 	var abs_path := _abs_path(path)
 	var existing := _read_text(abs_path)
 	if existing == text:
+		# Already up to date: that still counts as done.
 		_remember_tres(path, text)
-		return false
+		return true
 	var file := FileAccess.open(abs_path, FileAccess.WRITE)
 	if file == null:
 		push_error("AtlasPacker: could not write %s (%s)" % [path, error_string(FileAccess.get_open_error())])
