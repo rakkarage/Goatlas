@@ -78,17 +78,6 @@ unique_name_in_owner = true
 layout_mode = 2
 text = "Pack Images..."
 
-[node name="OutputMode" type="OptionButton" parent="Main/TopBar"]
-unique_name_in_owner = true
-layout_mode = 2
-tooltip_text = "What Pack Images writes"
-item_count = 4
-selected = 0
-popup/item_0 = "Atlas + .tres per tile"
-popup/item_1 = "Atlas + one SpriteFrames"
-popup/item_2 = "Atlas only"
-popup/item_3 = "Separate images"
-
 [node name="SelectAll" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
@@ -103,6 +92,51 @@ text = "Clear"
 unique_name_in_owner = true
 layout_mode = 2
 text = "Pixel Art"
+
+[node name="OptionsBar" type="HBoxContainer" parent="Main"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="OutputLabel" type="Label" parent="Main/OptionsBar"]
+layout_mode = 2
+text = "Output"
+
+[node name="OutputMode" type="OptionButton" parent="Main/OptionsBar"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "What Pack Images writes"
+item_count = 4
+selected = 0
+popup/item_0 = "Atlas + .tres per tile"
+popup/item_1 = "Atlas + one SpriteFrames"
+popup/item_2 = "Atlas only"
+popup/item_3 = "Separate images"
+
+[node name="GapLabel" type="Label" parent="Main/OptionsBar"]
+layout_mode = 2
+text = "Gap"
+
+[node name="Gutter" type="SpinBox" parent="Main/OptionsBar"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Transparent gap between sprites in the sheet. Applies to the next pack."
+min_value = 0.0
+max_value = 64.0
+value = 2.0
+suffix = " px"
+
+[node name="WidthLabel" type="Label" parent="Main/OptionsBar"]
+layout_mode = 2
+text = "Sheet width"
+
+[node name="SheetWidth" type="SpinBox" parent="Main/OptionsBar"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Maximum width of the sheet in pixels. Applies to the next pack."
+min_value = 64.0
+max_value = 8192.0
+value = 1024.0
+suffix = " px"
 
 [node name="Canvas" type="Control" parent="Main"]
 unique_name_in_owner = true

@@ -21,7 +21,7 @@ const PAD := 24.0
 const GROUP_GAP := 48.0
 const CHECKER_SIZE := 8
 
-# packing
+# packing defaults; the top bar overrides them
 const PACK_MAX_WIDTH := 1024
 const PACK_GUTTER := 2 # transparent gap between sprites (stops texture bleeding)
 
@@ -86,6 +86,9 @@ var _checker_tex: Texture2D = null
 # pack-images flow
 var _pack_folder_files: Array[String] = []
 var _output_mode: int = OutputMode.SLICES_PER_TILE
+# Packing numbers, editable in the top bar.
+var _gutter: int = PACK_GUTTER
+var _sheet_width: int = PACK_MAX_WIDTH
 
 # written this session: the editor cache is stale for these
 var _written_tres: Dictionary = {} # tres_path -> written text
@@ -118,6 +121,10 @@ func _ready() -> void:
 	%Clear.pressed.connect(_clear_selection)
 	%SelectAll.pressed.connect(_select_all)
 	%OutputMode.item_selected.connect(_on_output_mode_selected)
+	%Gutter.value = _gutter
+	%Gutter.value_changed.connect(_on_gutter_changed)
+	%SheetWidth.value = _sheet_width
+	%SheetWidth.value_changed.connect(_on_sheet_width_changed)
 	_dir_dialog.dir_selected.connect(_on_dir_selected)
 	_pack_folder_dialog.files_selected.connect(_on_pack_folder_files_selected)
 	_pack_folder_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
@@ -633,6 +640,15 @@ func _entries_at(view_pos: Vector2) -> Array[int]:
 
 #region 🔖 Selection
 
+func _on_gutter_changed(value: float) -> void:
+	# The gap between sprites: 0 puts them right next to each other, which
+	# bleeds under linear filtering. Applies to the next pack.
+	_gutter = maxi(0, int(value))
+
+func _on_sheet_width_changed(value: float) -> void:
+	# How wide the sheet may grow before it wraps to the next row.
+	_sheet_width = maxi(64, int(value))
+
 func _on_output_mode_selected(index: int) -> void:
 	_output_mode = index
 	_status.text = "Pack Images will write: %s" % _output_mode_label()
@@ -861,7 +877,7 @@ func _pack_images(image_paths: Array[String], out_path: String) -> void:
 		return
 
 	# --- 4. build and save the sheet --------------------------------------
-	var placement := _shelf_pack(packed_items, PACK_MAX_WIDTH)
+	var placement := _shelf_pack(packed_items, _sheet_width)
 	var sheet_size: Vector2i = placement["size"]
 	var rects: Array = placement["rects"]
 	var canvas := Image.create_empty(sheet_size.x, sheet_size.y, false, Image.FORMAT_RGBA8)
@@ -1077,20 +1093,20 @@ func _pack_selected(out_path: String) -> void:
 	var target_group := _group_for_path(abs_out)
 	var canvas: Image = null
 	var base_y := 0
-	var max_w := PACK_MAX_WIDTH
+	var max_w := _sheet_width
 	if not target_group.is_empty():
 		var existing := _load_image(String(target_group.get("image_path", out_path)))
 		if existing != null:
 			canvas = existing.duplicate()
 			# Keep a gutter between the old content and the new block, so the
 			# two cannot bleed into each other.
-			base_y = canvas.get_height() + PACK_GUTTER
-			max_w = maxi(canvas.get_width(), PACK_MAX_WIDTH)
+			base_y = canvas.get_height() + _gutter
+			max_w = maxi(canvas.get_width(), _sheet_width)
 		else:
-			var sz: Vector2i = target_group.get("size", Vector2i(PACK_MAX_WIDTH, PACK_MAX_WIDTH))
-			canvas = Image.create_empty(maxi(sz.x, PACK_MAX_WIDTH), maxi(sz.y, 1), false, Image.FORMAT_RGBA8)
+			var sz: Vector2i = target_group.get("size", Vector2i(_sheet_width, _sheet_width))
+			canvas = Image.create_empty(maxi(sz.x, _sheet_width), maxi(sz.y, 1), false, Image.FORMAT_RGBA8)
 			canvas.fill(Color(0, 0, 0, 0))
-			max_w = maxi(sz.x, PACK_MAX_WIDTH)
+			max_w = maxi(sz.x, _sheet_width)
 
 	var placement := _shelf_pack(packed_items, max_w)
 	var rects: Array = placement["rects"]
@@ -1154,7 +1170,7 @@ func _group_for_path(abs_path: String) -> Dictionary:
 
 func _shelf_pack(items: Array[Dictionary], max_width: int) -> Dictionary:
 	# Shelf packing: fill a row, wrap to the next one when it does not fit.
-	# PACK_GUTTER keeps a transparent gap between neighbours so that linear
+	# The gap keeps a transparent space between neighbours so that linear
 	# filtering cannot bleed one sprite into the next.
 	var x := 0
 	var y := 0
@@ -1166,11 +1182,11 @@ func _shelf_pack(items: Array[Dictionary], max_width: int) -> Dictionary:
 		var w: int = maxi(item_size.x, 1)
 		var h: int = maxi(item_size.y, 1)
 		if x > 0 and x + w > max_width:
-			y += shelf_h + PACK_GUTTER
+			y += shelf_h + _gutter
 			x = 0
 			shelf_h = 0
 		elif x > 0:
-			x += PACK_GUTTER
+			x += _gutter
 		rects.append(Rect2i(x, y, w, h))
 		x += w
 		shelf_h = maxi(shelf_h, h)
