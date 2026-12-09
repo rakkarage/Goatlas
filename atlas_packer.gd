@@ -45,6 +45,7 @@ const COLOR_SLICE_LABEL := Color(1, 1, 1, 0.85)
 @onready var _canvas: Control = %Canvas
 @onready var _pack_dialog: FileDialog = %PackDialog
 @onready var _dir_dialog: FileDialog = %DirDialog
+@onready var _pack_folder_dialog: FileDialog = %PackFolderDialog
 @onready var _pixel_art: CheckBox = %PixelArt
 
 # scanned atlas data
@@ -62,6 +63,9 @@ var _panning := false
 var _pan_mouse_origin := Vector2.ZERO
 var _pan_origin := Vector2.ZERO
 var _checker_tex: Texture2D = null
+
+# pack-images flow
+var _pack_folder_files: Array[String] = []
 
 # written this session: the editor cache is stale for these
 var _written_tres: Dictionary = {} # tres_path -> written text
@@ -84,9 +88,13 @@ func _ready() -> void:
 	%Fit.pressed.connect(_fit_view)
 	%Unpack.pressed.connect(_unpack_selected)
 	%Pack.pressed.connect(_on_pack_pressed)
+	%PackFolder.pressed.connect(_on_pack_folder_pressed)
 	%Clear.pressed.connect(_clear_selection)
 	_dir_dialog.dir_selected.connect(_on_dir_selected)
+	_pack_folder_dialog.files_selected.connect(_on_pack_folder_files_selected)
+	_pack_folder_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
 	_pack_dialog.file_selected.connect(_on_pack_file_selected)
+	_pack_dialog.canceled.connect(_on_pack_dialog_canceled)
 	_canvas.draw.connect(_draw_canvas)
 	_canvas.gui_input.connect(_on_canvas_gui_input)
 	_canvas.resized.connect(_canvas.queue_redraw)
@@ -626,6 +634,7 @@ func _unpack_selected() -> void:
 #region 📦 Pack
 
 func _on_pack_pressed() -> void:
+	_pack_folder_files.clear()
 	var items := _selected_entries()
 	if items.is_empty():
 		_status.text = "Pack: nothing selected."
@@ -644,6 +653,7 @@ func _on_pack_pressed() -> void:
 
 func _on_native_pack_file_selected(status: bool, selected_paths: PackedStringArray, _selected_filter_index: int) -> void:
 	if not status or selected_paths.is_empty():
+		_pack_folder_files.clear()
 		return
 	_on_pack_file_selected(selected_paths[0])
 
@@ -652,7 +662,199 @@ func _on_pack_file_selected(out_path: String) -> void:
 		var localized := ProjectSettings.localize_path(out_path)
 		if localized.begins_with("res://"):
 			out_path = localized
+	if not _pack_folder_files.is_empty():
+		var files := _pack_folder_files.duplicate()
+		_pack_folder_files.clear()
+		_pack_images(files, out_path)
+		return
 	_pack_selected(out_path)
+
+func _on_pack_dialog_canceled() -> void:
+	_pack_folder_files.clear()
+
+func _on_pack_folder_pressed() -> void:
+	_pack_folder_files.clear()
+	var start_dir := _root_input.text.strip_edges()
+	if start_dir == "":
+		start_dir = _scan_root_dir()
+	if start_dir == "":
+		start_dir = _abs_path("res://")
+	var abs_start := _abs_path(start_dir)
+	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
+		DisplayServer.file_dialog_show("Pack Images", abs_start, "", false, DisplayServer.FILE_DIALOG_MODE_OPEN_FILES, PackedStringArray(["*.png,*.webp,*.jpg,*.jpeg,*.bmp ; Images"]), _on_native_pack_images_selected)
+		return
+	if DirAccess.dir_exists_absolute(abs_start):
+		_pack_folder_dialog.current_dir = abs_start
+	_pack_folder_dialog.popup_centered()
+
+func _on_native_pack_images_selected(status: bool, selected_paths: PackedStringArray, _selected_filter_index: int) -> void:
+	if not status or selected_paths.is_empty():
+		return
+	_on_pack_folder_files_selected(selected_paths)
+
+func _on_pack_folder_files_selected(paths: PackedStringArray) -> void:
+	var files: Array[String] = []
+	for p in paths:
+		var s := String(p).strip_edges()
+		if s != "":
+			files.append(s)
+	if files.is_empty():
+		return
+	# Remember selected files; ask where to save the atlas sheet.
+	_pack_folder_files = files
+	var default_dir := _abs_path(files[0]).get_base_dir()
+	var default_path := default_dir.path_join(PACK_FILE_NAME)
+	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
+		DisplayServer.file_dialog_show("Save Packed Atlas", default_dir, PACK_FILE_NAME, false, DisplayServer.FILE_DIALOG_MODE_SAVE_FILE, PackedStringArray(["*.webp ; WebP Image"]), _on_native_pack_file_selected)
+		return
+	_pack_dialog.current_path = default_path
+	_pack_dialog.popup_centered()
+
+func _list_image_files(dir_path: String) -> Array[String]:
+	var out: Array[String] = []
+	var abs_dir := _abs_path(dir_path)
+	var dir := DirAccess.open(abs_dir)
+	if dir == null:
+		return out
+	var allowed := {"png": true, "webp": true, "jpg": true, "jpeg": true, "bmp": true}
+	dir.list_dir_begin()
+	var name := dir.get_next()
+	while name != "":
+		if not dir.current_is_dir() and not name.begins_with("."):
+			var ext := name.get_extension().to_lower()
+			if allowed.has(ext):
+				out.append(abs_dir.path_join(name))
+		name = dir.get_next()
+	dir.list_dir_end()
+	out.sort()
+	return out
+
+func _path_to_res(path: String) -> String:
+	if path.begins_with("res://"):
+		return path
+	var localized := ProjectSettings.localize_path(path)
+	if localized.begins_with("res://"):
+		return localized
+	if _res_base != "":
+		var abs_base := _abs_path("res://").simplify_path()
+		var abs_path := _abs_path(path).simplify_path()
+		if abs_path == abs_base:
+			return "res://"
+		var prefix := abs_base + "/"
+		if abs_path.begins_with(prefix):
+			return "res://" + abs_path.substr(prefix.length())
+	return path
+
+func _pack_folder_of_images(source_dir: String, out_path: String) -> void:
+	# Back-compat: pack all images from a directory.
+	var abs_source := _abs_path(source_dir)
+	var files: Array[String] = []
+	for p in _list_image_files(abs_source):
+		files.append(p)
+	_pack_images(files, out_path, abs_source)
+
+func _pack_images(image_paths: Array[String], out_path: String, source_root: String = "") -> void:
+	var abs_out := _abs_path(out_path)
+	var filtered: Array[String] = []
+	var allowed := {"png": true, "webp": true, "jpg": true, "jpeg": true, "bmp": true}
+	for p in image_paths:
+		var abs_p := _abs_path(p)
+		if abs_p == abs_out:
+			continue
+		if not FileAccess.file_exists(abs_p):
+			continue
+		var ext := abs_p.get_extension().to_lower()
+		if not allowed.has(ext):
+			continue
+		filtered.append(abs_p)
+	if filtered.is_empty():
+		_status.text = "Pack Images: no images selected/found."
+		return
+	# Sort for deterministic packing.
+	filtered.sort()
+
+	var base_dir := source_root
+	if base_dir == "":
+		base_dir = filtered[0].get_base_dir()
+	base_dir = _abs_path(base_dir)
+	# Make res:// mapping sensible for this folder so generated .tres paths are portable.
+	_res_base = _resolve_res_base(base_dir)
+	# Show the folder in the root field so the follow-up scan lands there.
+	var localized_root := ProjectSettings.localize_path(base_dir)
+	if localized_root.begins_with("res://") and _res_base == "":
+		_root_input.text = localized_root
+	else:
+		_root_input.text = base_dir
+
+	var packed_items: Array[Dictionary] = []
+	for img_path in filtered:
+		var image := _load_raw_image(img_path)
+		if image == null:
+			_status.text = "Pack Images: could not read image %s" % img_path
+			return
+		packed_items.append({
+			"name": img_path.get_file().get_basename(),
+			"source_path": img_path,
+			"image": image,
+			"size": image.get_size(),
+		})
+
+	var placement := _shelf_pack(packed_items, 1024)
+	var sheet_size: Vector2i = placement["size"]
+	var rects: Array = placement["rects"]
+	var canvas := Image.create_empty(sheet_size.x, sheet_size.y, false, Image.FORMAT_RGBA8)
+	canvas.fill(Color(0, 0, 0, 0))
+	for i in packed_items.size():
+		var dst: Rect2i = rects[i]
+		var img: Image = packed_items[i]["image"]
+		canvas.blit_rect(img, Rect2i(Vector2i.ZERO, img.get_size()), dst.position)
+
+	var out_dir := abs_out.get_base_dir()
+	if not DirAccess.dir_exists_absolute(out_dir):
+		DirAccess.make_dir_recursive_absolute(out_dir)
+	var save_err := canvas.save_webp(abs_out, false, 1.0)
+	if save_err != OK:
+		_status.text = "Pack Images: could not save %s (%s)" % [out_path, error_string(save_err)]
+		return
+	var atlas_res_path := _path_to_res(out_path)
+	_mark_written_image(out_path)
+	_mark_written_image(atlas_res_path)
+	# Forge import using the first source image as a settings donor when available.
+	var donor := String(packed_items[0]["source_path"])
+	_forge_import(atlas_res_path, donor)
+	var tex_uid := _uid_or_empty(out_path)
+	if tex_uid == "":
+		tex_uid = _uid_or_empty(atlas_res_path)
+
+	var wrote := 0
+	var skipped := 0
+	for i in packed_items.size():
+		var item: Dictionary = packed_items[i]
+		var dst2: Rect2i = rects[i]
+		var tres_path := String(item["source_path"]).get_base_dir().path_join("%s.tres" % String(item["name"]))
+		var tres_res_path := _path_to_res(tres_path)
+		# Don't clobber an existing .tres that isn't an AtlasTexture we generated.
+		if FileAccess.file_exists(tres_path):
+			var existing_text := _read_text(tres_path)
+			if existing_text != "" and not existing_text.begins_with('[gd_resource type="AtlasTexture"'):
+				skipped += 1
+				print("Pack Images: skipped non-AtlasTexture %s" % tres_path)
+				continue
+		var tres_uid := _uid_for_path(tres_res_path)
+		if tres_uid == "":
+			tres_uid = _uid_from_tres_text(tres_path)
+		var tres_text := _make_atlas_tres(tres_uid, tex_uid, atlas_res_path, dst2)
+		if _write_text_file(tres_res_path, tres_text):
+			wrote += 1
+		else:
+			# Still counts as processed (already up to date).
+			wrote += 1
+
+	var msg := "Pack Images: packed %d image(s) -> %s (%dx%d), wrote %d .tres file(s)." % [packed_items.size(), out_path, sheet_size.x, sheet_size.y, wrote]
+	if skipped > 0:
+		msg += " Skipped %d existing non-AtlasTexture .tres file(s)." % skipped
+	call_deferred("_refresh_after_write", msg)
+	print(msg)
 
 func _default_pack_path() -> String:
 	# Save next to the folder being scanned, not next to the executable: in a

@@ -73,6 +73,11 @@ unique_name_in_owner = true
 layout_mode = 2
 text = "Pack..."
 
+[node name="PackFolder" type="Button" parent="Main/TopBar"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Pack Images..."
+
 [node name="Clear" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
@@ -110,3 +115,10 @@ unique_name_in_owner = true
 title = "Open a Directory"
 file_mode = 2
 access = 1
+
+[node name="PackFolderDialog" type="FileDialog" parent="."]
+unique_name_in_owner = true
+title = "Pack Images"
+file_mode = 1
+access = 1
+filters = PackedStringArray("*.png,*.webp,*.jpg,*.jpeg,*.bmp ; Images")
