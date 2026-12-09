@@ -63,8 +63,8 @@ const COLOR_SLICE_LABEL := Color(1, 1, 1, 0.85)
 @onready var _status: TextEdit = %Status
 @onready var _canvas: Control = %Canvas
 @onready var _pack_dialog: FileDialog = %PackDialog
-@onready var _dir_dialog: FileDialog = %DirDialog
-@onready var _pack_folder_dialog: FileDialog = %PackFolderDialog
+@onready var _browse_dialog: FileDialog = %BrowseDialog
+@onready var _pack_images_dialog: FileDialog = %PackImagesDialog
 @onready var _pixel_art: CheckBox = %PixelArt
 
 # scanned atlas data
@@ -125,21 +125,21 @@ func _ready() -> void:
 	%Gutter.value_changed.connect(_on_gutter_changed)
 	%SheetWidth.value = _sheet_width
 	%SheetWidth.value_changed.connect(_on_sheet_width_changed)
-	_dir_dialog.dir_selected.connect(_on_dir_selected)
-	_pack_folder_dialog.files_selected.connect(_on_pack_folder_files_selected)
-	_pack_folder_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
+	_browse_dialog.dir_selected.connect(_on_dir_selected)
+	_pack_images_dialog.files_selected.connect(_on_pack_folder_files_selected)
+	_pack_images_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
 	_pack_dialog.file_selected.connect(_on_pack_file_selected)
 	_pack_dialog.canceled.connect(_on_pack_dialog_canceled)
 	# The scene file ships the right modes, but set them here too: the tool is
 	# often dropped into an existing project with an older copy of the scene.
 	_pack_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
-	_dir_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
-	_pack_folder_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
+	_browse_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
+	_pack_images_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
 	# ACCESS_USERDATA would only let the dialogs see user:// - the whole point
 	# of this tool is to reach into the project and into arbitrary folders.
 	_pack_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	_dir_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	_pack_folder_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_browse_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_pack_images_dialog.access = FileDialog.ACCESS_FILESYSTEM
 	_canvas.draw.connect(_draw_canvas)
 	_canvas.gui_input.connect(_on_canvas_gui_input)
 	_canvas.resized.connect(_canvas.queue_redraw)
@@ -218,8 +218,8 @@ func _on_browse_pressed() -> void:
 	if current != "":
 		var abs_current := _abs_path(current)
 		if DirAccess.dir_exists_absolute(abs_current):
-			_dir_dialog.current_dir = abs_current
-	_dir_dialog.popup_centered()
+			_browse_dialog.current_dir = abs_current
+	_browse_dialog.popup_centered()
 
 func _on_native_dir_selected(status: bool, selected_paths: PackedStringArray, _selected_filter_index: int) -> void:
 	if not status or selected_paths.is_empty():
@@ -788,8 +788,8 @@ func _on_pack_folder_pressed() -> void:
 		DisplayServer.file_dialog_show("Pack Images", abs_start, "", false, DisplayServer.FILE_DIALOG_MODE_OPEN_FILES, PackedStringArray(["*.png,*.webp,*.jpg,*.jpeg,*.bmp ; Images"]), _on_native_pack_images_selected)
 		return
 	if DirAccess.dir_exists_absolute(abs_start):
-		_pack_folder_dialog.current_dir = abs_start
-	_pack_folder_dialog.popup_centered()
+		_pack_images_dialog.current_dir = abs_start
+	_pack_images_dialog.popup_centered()
 
 func _on_native_pack_images_selected(status: bool, selected_paths: PackedStringArray, _selected_filter_index: int) -> void:
 	if not status or selected_paths.is_empty():

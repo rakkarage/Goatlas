@@ -46,51 +46,61 @@ text = "Root"
 unique_name_in_owner = true
 layout_mode = 2
 size_flags_horizontal = 3
+tooltip_text = "Folder to scan for AtlasTexture .tres files (res:// path or absolute folder)."
 placeholder_text = "res://folder   or   /absolute/path/to/project"
 
 [node name="Browse" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Choose the root folder to scan."
 text = "Browse..."
 
 [node name="Scan" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Scan the root folder for AtlasTexture .tres files and show their slices."
 text = "Scan"
 
 [node name="Fit" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Fit the atlas view to the canvas."
 text = "Fit"
 
 [node name="Unpack" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Export selected slices as separate images and rewrite their .tres files to point at those images."
 text = "Unpack"
 
 [node name="Pack" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Pack selected slices into one atlas image and update their .tres files to point at it."
 text = "Pack..."
 
 [node name="PackFolder" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Pick image files, then save a packed atlas/sheet. Output also depends on Output mode."
 text = "Pack Images..."
 
 [node name="SelectAll" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Select all visible slices."
 text = "Select All"
 
 [node name="Clear" type="Button" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Clear slice selection and pack target."
 text = "Clear"
 
 [node name="PixelArt" type="CheckBox" parent="Main/TopBar"]
 unique_name_in_owner = true
 layout_mode = 2
+tooltip_text = "Preview with nearest-neighbor filtering and pixel snapping."
 text = "Pixel Art"
 
 [node name="OptionsBar" type="HBoxContainer" parent="Main"]
@@ -160,13 +170,13 @@ access = 2
 filters = PackedStringArray("*.webp ; WebP Image")
 current_path = "res://Packed.webp"
 
-[node name="DirDialog" type="FileDialog" parent="."]
+[node name="BrowseDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
 title = "Open a Directory"
 file_mode = 3
 access = 2
 
-[node name="PackFolderDialog" type="FileDialog" parent="."]
+[node name="PackImagesDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
 title = "Pack Images"
 file_mode = 1
